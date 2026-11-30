@@ -140,7 +140,6 @@ GetOptions(
     "nofire"                    => \$opts{'nofire'},
     "noio"                      => \$opts{'noio'},
     "phys=s"                    => \$opts{'phys'},
-    "snicar_frc=s"              => \$opts{'snicar_frc'}, 
     "s|silent"                  => \$opts{'silent'},
     "sitespf_pt=s"              => \$opts{'sitespf_pt'},
     "usr_src=s"                 => \$opts{'usr_src'},
