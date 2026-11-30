@@ -66,6 +66,15 @@ host capacity permits. If the containers contend for one processor, assign
 them distinct Docker CPU sets; do not run concurrent builds against the same
 `EXEROOT` or use a shared temporary input-staging directory.
 
+For a direct CIME single-gridcell sensitivity outside OLMT, use
+`.agents/skills/cime-gridcell-run/SKILL.md`. The lead may assign setup,
+execution, and status verification using `docs/agents/CIME_RUN_AGENT.md`.
+Give the agent exact case and run paths,
+checkout and revision, machine or container, parameter/namelist changes,
+and expected model end date. The lead retains scientific decisions, code
+changes, and interpretation. Do not use a shared mutable case root for
+parallel experiments.
+
 ### Rebuild a case
 ```bash
 #Do not clean just build again
