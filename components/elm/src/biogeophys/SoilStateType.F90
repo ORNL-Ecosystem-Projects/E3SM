@@ -34,6 +34,7 @@ module SoilStateType
   implicit none
   save
   public
+  private :: prescribed_peat_transition_integral
   !
   ! !PUBLIC TYPES:
   type, public :: soilstate_type
@@ -344,8 +345,12 @@ contains
     use pftvarcon           , only : peat_zsapric_depth, hummock_acrotelm_depth
     use fileutils           , only : getfil
     use organicFileMod      , only : organicrd
-    use SharedParamsMod   , only : ParamsShareInst, peat_hydraulic_b_max, peat_hydraulic_hksat_min, &
-                                       peat_hydraulic_bulk_density_min, peat_hydraulic_bulk_density_max
+    use SharedParamsMod   , only : ParamsShareInst, peat_hydraulic_b_max, peat_hydraulic_b_surface, &
+                                       peat_hydraulic_sucsat_surface, peat_hydraulic_sucsat_deep, &
+                                       peat_hydraulic_hksat_min, &
+                                       peat_hydraulic_bulk_density_min, peat_hydraulic_bulk_density_max, &
+                                       peat_hydraulic_carbon_fraction, peat_compaction_surface_density, &
+                                       peat_compaction_deep_density, peat_compaction_transition_width
     use FuncPedotransferMod , only : pedotransf, get_ipedof
     use RootBiophysMod      , only : init_vegrootfr
     use, intrinsic :: ieee_exceptions
@@ -373,6 +378,7 @@ contains
     real(r8)           :: zsapric_col                   ! column-local organic hydraulic transition depth (m)
     real(r8)           :: organic_depth                 ! depth used by organic hydraulic functions (m)
     real(r8)           :: organic_bulk_density          ! dry organic-matter bulk density (kg/m3)
+    real(r8)           :: peat_layer_top, peat_layer_bottom, peat_transition_fraction
     real(r8)           :: max_bog_elevation             ! highest active bog-peat elevation in this gridcell (m)
     real(r8)           :: csol_bedrock   = 2.0e6_r8     ! vol. heat capacity of granite/sandstone  J/(m3 K)(Shabbir, 2000)
     real(r8)           :: pcalpha        = 0.5_r8       ! percolation threshold
@@ -405,7 +411,7 @@ contains
     integer            :: ipedof
     integer            :: begc, endc
     integer            :: begg, endg
-    logical            :: use_bog_organic               ! apply peatland-specific organic hydraulics
+    logical            :: use_peat_organic              ! apply peatland-specific organic hydraulics
     logical            :: use_hummock_organic           ! topounit is the highest active bog peat surface
     real(r8), parameter :: min_liquid_pressure = -10132500._r8 ! Minimum soil liquid water pressure [mm]
     !-----------------------------------------------------------------------
@@ -770,9 +776,11 @@ contains
                 call pedotransf(ipedof, sand, clay, &
                      this%watsat_col(c,lev), this%bsw_col(c,lev), this%sucsat_col(c,lev), xksat)
 
-                use_bog_organic = use_humhol .and. top_pp%is_bog(t) .and. top_pp%peat_depth(t) > 0._r8
+                ! Apply the peat retention profile to every peat-bearing
+                ! topounit, including a fen that is not classified as bog.
+                use_peat_organic = use_humhol .and. top_pp%peat_depth(t) > 0._r8
                 use_hummock_organic = .false.
-                if (use_bog_organic) then
+                if (use_peat_organic) then
                    max_bog_elevation = -huge(1._r8)
                    num_bog_topounits = 0
                    do tpeer = grc_pp%topi(g), grc_pp%topf(g)
@@ -788,34 +796,51 @@ contains
 
                 zsapric_col = zsapric
                 organic_depth = zsoi(lev)
-                if (use_bog_organic) zsapric_col = peat_zsapric_depth
+                if (use_peat_organic) zsapric_col = peat_zsapric_depth
                 if (use_hummock_organic) organic_depth = max(0._r8, zsoi(lev) - hummock_acrotelm_depth)
 
                 if (use_humhol .and. use_jules_peat_hydraulics .and. &
                      top_pp%peat_depth(t) > 0._r8 .and. &
                      organic_depth <= top_pp%peat_depth(t)) then
-                   ! Initialize density-dependent peat hydraulics from the
-                   ! supplied dry organic-matter density. During integration,
-                   ! SoilLittVertTransp refreshes these properties from the
-                   ! modeled physical-equivalent solid peat density.
-                   organic_bulk_density = this%cellorg_col(c,min(lev,nlevsoi))
+                   ! SP has no prognostic peat carbon. Use the same prescribed
+                   ! acrotelm-dependent target density as the CNP compaction
+                   ! scheme, converted from kg C to kg dry organic matter.
+                   ! CNP instead initializes from the surface ORGANIC field
+                   ! and refreshes hydraulics from modeled peat carbon.
+                   if (.not. use_cn .and. top_pp%acrotelm_depth(t) > 0._r8) then
+                      peat_layer_top = max(0._r8, zsoi(lev) - 0.5_r8 * dzsoi(lev))
+                      peat_layer_bottom = peat_layer_top + dzsoi(lev)
+                      peat_transition_fraction = min(1._r8, max(0._r8, &
+                           (prescribed_peat_transition_integral(peat_layer_bottom, &
+                            top_pp%acrotelm_depth(t), peat_compaction_transition_width) - &
+                            prescribed_peat_transition_integral(peat_layer_top, &
+                            top_pp%acrotelm_depth(t), peat_compaction_transition_width)) / dzsoi(lev)))
+                      organic_bulk_density = (peat_compaction_surface_density + &
+                           (peat_compaction_deep_density - peat_compaction_surface_density) * &
+                           peat_transition_fraction) / peat_hydraulic_carbon_fraction
+                   else
+                      organic_bulk_density = this%cellorg_col(c,min(lev,nlevsoi))
+                   end if
                    call jules_peat_hydraulic_properties(organic_bulk_density, &
                         om_watsat, om_b, om_sucsat, om_hksat)
                 else
                    om_watsat      = max(0.93_r8 - 0.1_r8   *(organic_depth/zsapric_col), 0.83_r8)
                    om_b           = min(2.7_r8  + 9.3_r8   *(organic_depth/zsapric_col), 12.0_r8)
-                   if (use_bog_organic) om_b = min(2.7_r8 + 9.3_r8 * &
-                        (organic_depth/zsapric_col), peat_hydraulic_b_max)
-                   if (use_bog_organic) then
+                   if (use_peat_organic) om_b = peat_hydraulic_b_surface + &
+                        (peat_hydraulic_b_max - peat_hydraulic_b_surface) * &
+                        min(1._r8, max(0._r8, organic_depth/zsapric_col))
+                   if (use_peat_organic) then
                       ! Preserve the modern ELM calculation outside peatland topounits.
-                      ! For bog peat, follow the intended CLM-SPRUCE fibric-to-sapric
-                      ! profile: suction declines from 10.3 mm toward a 10.1 mm floor.
-                      om_sucsat   = max(10.3_r8 - 0.2_r8   *(organic_depth/zsapric_col), 10.1_r8)
+                      ! Peat-only endpoints default to the existing CLM-SPRUCE
+                      ! 10.3-to-10.1 mm profile; calibration can change them.
+                      om_sucsat = peat_hydraulic_sucsat_surface + &
+                           (peat_hydraulic_sucsat_deep - peat_hydraulic_sucsat_surface) * &
+                           min(1._r8, max(0._r8, organic_depth/zsapric_col))
                    else
                       om_sucsat   = min(10.3_r8 - 0.2_r8   *(organic_depth/zsapric_col), 10.1_r8)
                    end if
                    om_hksat       = max(0.28_r8 - 0.2799_r8*(organic_depth/zsapric_col), 0.0001_r8)
-                   if (use_bog_organic) om_hksat = max(0.28_r8 - 0.2799_r8 * &
+                   if (use_peat_organic) om_hksat = max(0.28_r8 - 0.2799_r8 * &
                         (organic_depth/zsapric_col), peat_hydraulic_hksat_min)
                 end if
 
@@ -1008,7 +1033,8 @@ contains
     ! hydraulic properties using Chadburn et al. (2022), equations 13-16:
     ! https://doi.org/10.5194/gmd-15-1633-2022
     !
-    use SharedParamsMod, only : peat_hydraulic_particle_density, &
+    use SharedParamsMod, only : peat_hydraulic_particle_density, peat_hydraulic_hksat_scale, &
+         peat_jules_sucsat_scale, peat_jules_b_scale, &
          peat_hydraulic_bulk_density_min, peat_hydraulic_bulk_density_max
     real(r8), intent(in)  :: bulk_density ! kg dry organic matter / m3
     real(r8), intent(out) :: watsat       ! m3/m3
@@ -1019,11 +1045,24 @@ contains
 
     rho = min(peat_hydraulic_bulk_density_max, &
          max(peat_hydraulic_bulk_density_min, bulk_density))
-    sucsat = 1000._r8 * exp(0.023_r8 * rho - 5.08_r8)
-    bsw = 0.0304_r8 * rho + 1.53_r8
-    hksat = 1000._r8 * exp(-0.0532_r8 * rho - 6.63_r8)
+    sucsat = peat_jules_sucsat_scale * 1000._r8 * exp(0.023_r8 * rho - 5.08_r8)
+    bsw = peat_jules_b_scale * (0.0304_r8 * rho + 1.53_r8)
+    hksat = peat_hydraulic_hksat_scale * 1000._r8 * exp(-0.0532_r8 * rho - 6.63_r8)
     watsat = 1._r8 - rho / peat_hydraulic_particle_density
   end subroutine jules_peat_hydraulic_properties
+
+  pure real(r8) function prescribed_peat_transition_integral(z, acrotelm_depth, width)
+    real(r8), intent(in) :: z, acrotelm_depth, width
+
+    if (z <= acrotelm_depth) then
+       prescribed_peat_transition_integral = 0._r8
+    else if (z < acrotelm_depth + width) then
+       prescribed_peat_transition_integral = &
+            (z - acrotelm_depth)**2 / (2._r8 * width)
+    else
+       prescribed_peat_transition_integral = z - acrotelm_depth - 0.5_r8 * width
+    end if
+  end function prescribed_peat_transition_integral
 
   !------------------------------------------------------------------------
   subroutine Restart(this, bounds, ncid, flag)
@@ -1059,6 +1098,51 @@ contains
             long_name='hydraulic conductivity', units='mm/s', &
             interpinic_flag='interp', readvar=readvar, data=this%hk_l_col)
     endif
+    if (use_cn .and. use_humhol .and. use_jules_peat_hydraulics) then
+       ! Peat carbon updates these hydraulic properties during the run.
+       ! Restore them before the first Richards solve; the initial surface
+       ! ORGANIC profile no longer represents the spun-up peat column.
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_WATSAT', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic porosity', units='1', &
+            interpinic_flag='interp', readvar=readvar, data=this%watsat_col)
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_BSW', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic retention exponent', units='1', &
+            interpinic_flag='interp', readvar=readvar, data=this%bsw_col)
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_SUCSAT', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic air entry suction', units='mm', &
+            interpinic_flag='interp', readvar=readvar, data=this%sucsat_col)
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_HKSAT', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic saturated conductivity', units='mm/s', &
+            interpinic_flag='interp', readvar=readvar, data=this%hksat_col)
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_BD', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic dry bulk density', units='kg/m3', &
+            interpinic_flag='interp', readvar=readvar, data=this%bd_col)
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_WATDRY', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic dry water content', units='1', &
+            interpinic_flag='interp', readvar=readvar, data=this%watdry_col)
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_WATOPT', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic optimal water content', units='1', &
+            interpinic_flag='interp', readvar=readvar, data=this%watopt_col)
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_WATFC', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic field capacity', units='1', &
+            interpinic_flag='interp', readvar=readvar, data=this%watfc_col)
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_WATMIN', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic minimum water content', units='1', &
+            interpinic_flag='interp', readvar=readvar, data=this%watmin_col)
+       call restartvar(ncid=ncid, flag=flag, varname='PEAT_HYD_SUCMIN', xtype=ncd_double, &
+            dim1name='column', dim2name='levgrnd', switchdim=.true., &
+            long_name='peat hydraulic minimum suction', units='mm', &
+            interpinic_flag='interp', readvar=readvar, data=this%sucmin_col)
+    end if
     if(use_dynroot) then
        call restartvar(ncid=ncid, flag=flag, varname='root_depth', xtype=ncd_double,  &
             dim1name='pft', &

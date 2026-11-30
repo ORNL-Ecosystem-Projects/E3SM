@@ -119,11 +119,15 @@ attributes from the config_cache.xml file (with keys converted to upper-case).
 <use_lake_wat_storage>.false.</use_lake_wat_storage>
 <!-- Enable peatland topounit lateral water exchange -->
 <use_humhol>.false.</use_humhol>
+<use_peatland_layered_lateral_flow>.false.</use_peatland_layered_lateral_flow>
 <use_fen_bog_drainage>.false.</use_fen_bog_drainage>
+<use_lowest_topounit_ksat_drainage>.false.</use_lowest_topounit_ksat_drainage>
 <!-- Use standard roots unless peatland physics is enabled -->
 <use_peatland_roots>.false.</use_peatland_roots>
 <use_moss_capillary_nutrients>.false.</use_moss_capillary_nutrients>
 <use_prognostic_moss_water>.false.</use_prognostic_moss_water>
+<use_moss_topsoil_ice_limitation>.false.</use_moss_topsoil_ice_limitation>
+<use_moss_separate_respiration_stress>.false.</use_moss_separate_respiration_stress>
 <use_peatland_vertical_transport>.false.</use_peatland_vertical_transport>
 <use_peatland_compaction_profile>.false.</use_peatland_compaction_profile>
 
@@ -690,8 +694,11 @@ this mask will have smb calculated over the entire global land surface
 
 <!-- Use the radiation parameterization for fine-scale topographic effects -->
 <use_finetop_rad>.false.</use_finetop_rad>
-<!-- Apply shrub-canopy attenuation to moss PAR -->
-<use_shrub_moss_shading>.false.</use_shrub_moss_shading>
+<use_moss_understory>.false.</use_moss_understory>
+<use_shared_bog_tree_moss_shading>.false.</use_shared_bog_tree_moss_shading>
+<use_shared_bog_shrub_moss_shading>.false.</use_shared_bog_shrub_moss_shading>
+<use_paired_bog_multicanopy>.false.</use_paired_bog_multicanopy>
+<bog_tree_gap_fraction>0.25</bog_tree_gap_fraction>
 <!-- Apply topounit-resolved structure shading to ground shortwave -->
 <use_surface_structure_shading>.false.</use_surface_structure_shading>
 

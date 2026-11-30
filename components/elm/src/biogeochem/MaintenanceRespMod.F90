@@ -274,6 +274,15 @@ contains
              leaf_mr(p) = 0._r8
 
          end if
+         if (veg_pp%is_moss_bgc_overlay(p)) then
+            ! The moss photosynthesis solve uses br_mr_pft times the actual
+            ! biological leaf N and its soil-temperature/moisture response.
+            ! Collect exactly that flux here so the intercellular-CO2 solve,
+            ! LEAF_MR history, and MR -> AR -> NPP budget remain consistent.
+            c = veg_pp%column(p)
+            leaf_mr(p) = max(0._r8, photosyns_vars%moss_understory_leaf_mr_col(c)) * &
+                 12.011e-6_r8
+         end if
 
          if (woody(ivt(p)) >= 1.0_r8) then
             livestem_mr(p) = livestemn(p)*br_mr_woody*tc

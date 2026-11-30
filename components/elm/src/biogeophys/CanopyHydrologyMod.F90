@@ -16,7 +16,8 @@ module CanopyHydrologyMod
   use shr_sys_mod       , only : shr_sys_flush
   use decompMod         , only : bounds_type
   use abortutils        , only : endrun
-  use elm_varctl        , only : iulog, tw_irr, extra_gw_irr, irrigate, use_firn_percolation_and_compaction
+  use elm_varctl        , only : iulog, tw_irr, extra_gw_irr, irrigate, use_firn_percolation_and_compaction, &
+       use_moss_understory, use_cn
   use LandunitType      , only : lun_pp
   use atm2lndType       , only : atm2lnd_type
   use AerosolType       , only : aerosol_type
@@ -25,9 +26,12 @@ module CanopyHydrologyMod
   use ColumnType        , only : col_pp 
   use ColumnDataType    , only : col_es, col_ws, col_wf  
   use VegetationType    , only : veg_pp
-  use VegetationDataType, only : veg_ws, veg_wf  
+  use VegetationDataType, only : veg_ws, veg_wf, moss_overlay_dry_mass_kg
+  use VegetationPropertiesType, only : veg_vp
   use elm_varcon        , only : snw_rds_min
-  use pftvarcon         , only : irrigated
+  use pftvarcon         , only : irrigated, slatop
+  use SharedParamsMod   , only : moss_dry_mass_from_lai, moss_water_drainage_threshold, &
+       moss_emerged_pond_fraction
   use GridcellType      , only : grc_pp
   use timeinfoMod       , only : dtime_mod
   !
@@ -151,6 +155,7 @@ contains
      real(r8) :: h2ocanmx                                     ! maximum allowed water on canopy [mm]
      real(r8) :: fpi                                          ! coefficient of interception
      real(r8) :: xrun                                         ! excess water that exceeds the leaf capacity [mm/s]
+     real(r8) :: moss_mass, moss_space, moss_exposed, moss_catch
      real(r8) :: dz_snowf                                     ! layer thickness rate change due to precipitation [mm/s]
      real(r8) :: bifall(bounds%begc:bounds%endc)              ! bulk density of newly fallen dry snow [kg/m3]
      real(r8) :: fracsnow(bounds%begp:bounds%endp)            ! frac of precipitation that is snow
@@ -366,6 +371,31 @@ contains
              qflx_prec_grnd_rain(p) = 0.
              qflx_dirct_rain(p) = 0._r8
              qflx_leafdrip(p) = 0._r8
+          end if
+
+          veg_wf%qflx_moss_rain(p) = 0._r8
+          if (use_moss_understory .and. veg_pp%is_on_soil_col(p) .and. &
+               nint(veg_vp%nonvascular(veg_pp%itype(p))) /= 1 .and. &
+               top_pp%peat_depth(t) > 0._r8 .and. &
+               canopystate_vars%moss_understory_lai_patch(p) > 0._r8) then
+             ! The moss receives only the host canopy's throughfall and drip.
+             ! Ponded water bypasses the moss store only where it submerges
+             ! the living carpet; shoots can emerge above shallow ponds.
+             moss_exposed = max(0._r8, 1._r8 - frac_sno_eff(c) - frac_h2osfc(c)) + &
+                  moss_emerged_pond_fraction(frac_h2osfc(c), h2osfc(c), col_pp%micro_sigma(c))
+             if (use_cn) then
+                moss_mass = moss_overlay_dry_mass_kg(c)
+             else
+                moss_mass = moss_dry_mass_from_lai( &
+                     canopystate_vars%moss_understory_lai_patch(p), slatop(18), &
+                     veg_vp%froot_leaf(18))
+             end if
+             moss_space = max(0._r8, &
+                  moss_mass * moss_water_drainage_threshold - veg_ws%h2o_moss_storage(p))
+             moss_catch = min(qflx_prec_grnd_rain(p) * moss_exposed, moss_space / dtime)
+             veg_ws%h2o_moss_storage(p) = veg_ws%h2o_moss_storage(p) + moss_catch * dtime
+             qflx_prec_grnd_rain(p) = qflx_prec_grnd_rain(p) - moss_catch
+             veg_wf%qflx_moss_rain(p) = moss_catch
           end if
 
           ! Determine whether we're irrigating here; set qflx_irrig appropriately
@@ -862,7 +892,11 @@ contains
                     frac_h2osfc(c) = (3_r8/iwp_microrel(c)) * (2_r8*iwp_exclvol(c) - iwp_microrel(c)) * (d/iwp_microrel(c))**2_r8 &
                                      + (2_r8/iwp_microrel(c)) * (2_r8*iwp_microrel(c) - 3_r8*iwp_exclvol(c)) * (d/iwp_microrel(c))
 
-                else ! calculate water depth and inudation fraction if column is non-polygonal
+                else if (micro_sigma(c) <= 1.e-6_r8) then
+                    ! A flat peatland topounit is either wholly ponded or dry.
+                    ! H2OSFC is its pond depth in mm when positive.
+                    frac_h2osfc(c) = 1._r8
+                else ! calculate water depth and inundation fraction if column is non-polygonal
                     d=0.0
                     sigma=1.0e3_r8 * micro_sigma(c) ! convert to mm
                     do k=1,10

@@ -64,6 +64,15 @@ module PhotosynthesisType
      real(r8), pointer :: psnsha_wp_patch   (:)   => null()! patch product-limited shaded leaf photosynthesis (umol CO2/m**2/s)
 
      real(r8), pointer :: fpsn_patch        (:)   => null()! patch photosynthesis                 (umol CO2/m**2/s)
+     real(r8), pointer :: moss_understory_fpsn_patch (:) => null() ! diagnostic moss gross photosynthesis below host canopy
+     real(r8), pointer :: moss_understory_fpsn_col (:) => null() ! host-weighted moss photosynthesis per soil-column area
+     real(r8), pointer :: moss_understory_leaf_mr_patch (:) => null() ! moss leaf respiration below each host (umol CO2/m2/s)
+     real(r8), pointer :: moss_understory_leaf_mr_col (:) => null() ! host-weighted moss leaf respiration per column area
+     real(r8), pointer :: moss_understory_par_patch  (:) => null() ! visible radiation reaching moss (W/m2)
+     real(r8), pointer :: moss_understory_par_local_patch (:) => null() ! unchanged patch-local visible radiation (W/m2)
+     real(r8), pointer :: moss_understory_par_top_patch (:) => null() ! visible radiation above host canopy (W/m2)
+     real(r8), pointer :: moss_understory_par_direct_patch (:) => null() ! direct visible radiation transmitted by host (W/m2)
+     real(r8), pointer :: moss_understory_par_diffuse_patch (:) => null() ! diffuse visible radiation transmitted by host (W/m2)
      real(r8), pointer :: fpsn_wc_patch     (:)   => null()! patch Rubisco-limited photosynthesis (umol CO2/m**2/s)
      real(r8), pointer :: fpsn_wj_patch     (:)   => null()! patch RuBP-limited photosynthesis    (umol CO2/m**2/s)
      real(r8), pointer :: fpsn_wp_patch     (:)   => null()! patch product-limited photosynthesis (umol CO2/m**2/s)
@@ -104,6 +113,7 @@ module PhotosynthesisType
      procedure, public  :: Restart
      procedure, public  :: TimeStepInit
      procedure, public  :: NewPatchInit
+     procedure, public  :: ColumnMossSummary
      procedure, public :: InitAllocate
      procedure, private :: InitHistory
      procedure, private :: InitCold
@@ -175,6 +185,15 @@ contains
     allocate(this%psnsun_wp_patch   (begp:endp))           ; this%psnsun_wp_patch   (:)   = spval
     allocate(this%psnsha_wp_patch   (begp:endp))           ; this%psnsha_wp_patch   (:)   = spval
     allocate(this%fpsn_patch        (begp:endp))           ; this%fpsn_patch        (:)   = spval
+    allocate(this%moss_understory_fpsn_patch (begp:endp)) ; this%moss_understory_fpsn_patch (:) = 0._r8
+    allocate(this%moss_understory_fpsn_col   (begc:endc)) ; this%moss_understory_fpsn_col   (:) = 0._r8
+    allocate(this%moss_understory_leaf_mr_patch (begp:endp)) ; this%moss_understory_leaf_mr_patch (:) = 0._r8
+    allocate(this%moss_understory_leaf_mr_col (begc:endc)) ; this%moss_understory_leaf_mr_col (:) = 0._r8
+    allocate(this%moss_understory_par_patch  (begp:endp)) ; this%moss_understory_par_patch  (:) = 0._r8
+    allocate(this%moss_understory_par_local_patch (begp:endp)) ; this%moss_understory_par_local_patch (:) = 0._r8
+    allocate(this%moss_understory_par_top_patch (begp:endp)) ; this%moss_understory_par_top_patch (:) = 0._r8
+    allocate(this%moss_understory_par_direct_patch (begp:endp)) ; this%moss_understory_par_direct_patch (:) = 0._r8
+    allocate(this%moss_understory_par_diffuse_patch (begp:endp)) ; this%moss_understory_par_diffuse_patch (:) = 0._r8
     allocate(this%fpsn_wc_patch     (begp:endp))           ; this%fpsn_wc_patch     (:)   = spval
     allocate(this%fpsn_wj_patch     (begp:endp))           ; this%fpsn_wj_patch     (:)   = spval
     allocate(this%fpsn_wp_patch     (begp:endp))           ; this%fpsn_wp_patch     (:)   = spval
@@ -240,6 +259,43 @@ contains
     call hist_addfld1d (fname='FPSN', units='umol/m2s',  &
          avgflag='A', long_name='photosynthesis', &
          ptr_patch=this%fpsn_patch, set_lake=0._r8, set_urb=0._r8)
+
+    call hist_addfld1d (fname='MOSS_UNDERSTORY_FPSN', units='umol/m2s', &
+         avgflag='A', long_name='diagnostic gross photosynthesis of moss beneath vascular canopy', &
+         ptr_patch=this%moss_understory_fpsn_patch, default='inactive', &
+         set_lake=0._r8, set_urb=0._r8)
+    call hist_addfld1d (fname='MOSS_UNDERSTORY_FPSN_COL', units='umol/m2s', &
+         avgflag='A', long_name='host-area-weighted moss gross photosynthesis per soil-column area', &
+         ptr_col=this%moss_understory_fpsn_col, default='inactive', &
+         set_lake=0._r8, set_urb=0._r8)
+    call hist_addfld1d (fname='MOSS_UNDERSTORY_LEAF_MR', units='umol/m2s', &
+         avgflag='A', long_name='CN moss leaf maintenance respiration beneath vascular canopy', &
+         ptr_patch=this%moss_understory_leaf_mr_patch, default='inactive', &
+         set_lake=0._r8, set_urb=0._r8)
+    call hist_addfld1d (fname='MOSS_UNDERSTORY_LEAF_MR_COL', units='umol/m2s', &
+         avgflag='A', long_name='host-area-weighted moss leaf maintenance respiration per soil-column area', &
+         ptr_col=this%moss_understory_leaf_mr_col, default='inactive', &
+         set_lake=0._r8, set_urb=0._r8)
+    call hist_addfld1d (fname='MOSS_UNDERSTORY_PAR', units='W/m2', &
+         avgflag='A', long_name='visible radiation reaching moss beneath vascular canopy', &
+         ptr_patch=this%moss_understory_par_patch, default='inactive', &
+         set_lake=0._r8, set_urb=0._r8)
+    call hist_addfld1d (fname='MOSS_UNDERSTORY_PAR_LOCAL', units='W/m2', &
+         avgflag='A', long_name='patch-local visible radiation before shared bog tree shade', &
+         ptr_patch=this%moss_understory_par_local_patch, default='inactive', &
+         set_lake=0._r8, set_urb=0._r8)
+    call hist_addfld1d (fname='MOSS_UNDERSTORY_PAR_TOP', units='W/m2', &
+         avgflag='A', long_name='visible radiation above moss host canopy', &
+         ptr_patch=this%moss_understory_par_top_patch, default='inactive', &
+         set_lake=0._r8, set_urb=0._r8)
+    call hist_addfld1d (fname='MOSS_UNDERSTORY_PAR_DIRECT', units='W/m2', &
+         avgflag='A', long_name='direct visible radiation reaching moss beneath host canopy', &
+         ptr_patch=this%moss_understory_par_direct_patch, default='inactive', &
+         set_lake=0._r8, set_urb=0._r8)
+    call hist_addfld1d (fname='MOSS_UNDERSTORY_PAR_DIFFUSE', units='W/m2', &
+         avgflag='A', long_name='diffuse visible radiation reaching moss beneath host canopy', &
+         ptr_patch=this%moss_understory_par_diffuse_patch, default='inactive', &
+         set_lake=0._r8, set_urb=0._r8)
 
     this%fpsn_wc_patch(begp:endp) = spval
     call hist_addfld1d (fname='FPSN_WC', units='umol/m2s',  &
@@ -440,6 +496,13 @@ contains
           this%psnsha_wp_patch(p) = 0._r8
 
           this%fpsn_patch(p)      = 0._r8
+          this%moss_understory_fpsn_patch(p) = 0._r8
+          this%moss_understory_leaf_mr_patch(p) = 0._r8
+          this%moss_understory_par_patch(p)  = 0._r8
+          this%moss_understory_par_local_patch(p) = 0._r8
+          this%moss_understory_par_top_patch(p) = 0._r8
+          this%moss_understory_par_direct_patch(p) = 0._r8
+          this%moss_understory_par_diffuse_patch(p) = 0._r8
           this%fpsn_wc_patch(p)   = 0._r8
           this%fpsn_wj_patch(p)   = 0._r8
           this%fpsn_wp_patch(p)   = 0._r8
@@ -498,6 +561,13 @@ contains
           photosyns_vars%psnsha_wp_patch(p) = 0._r8
 
           photosyns_vars%fpsn_patch(p)      = 0._r8
+          photosyns_vars%moss_understory_fpsn_patch(p) = 0._r8
+          photosyns_vars%moss_understory_leaf_mr_patch(p) = 0._r8
+          photosyns_vars%moss_understory_par_patch(p)  = 0._r8
+          photosyns_vars%moss_understory_par_local_patch(p) = 0._r8
+          photosyns_vars%moss_understory_par_top_patch(p) = 0._r8
+          photosyns_vars%moss_understory_par_direct_patch(p) = 0._r8
+          photosyns_vars%moss_understory_par_diffuse_patch(p) = 0._r8
           photosyns_vars%fpsn_wc_patch(p)   = 0._r8
           photosyns_vars%fpsn_wj_patch(p)   = 0._r8
           photosyns_vars%fpsn_wp_patch(p)   = 0._r8
@@ -525,6 +595,27 @@ contains
     end do
 
   end subroutine photosyns_vars_TimeStepInit
+
+  !-----------------------------------------------------------------------
+  subroutine ColumnMossSummary(this, bounds, num_soilc, filter_soilc)
+    ! One moss biological patch per soil column will receive this flux.
+    ! Its environment-dependent components are computed beneath each host.
+    use subgridAveMod, only : p2c_1d_filter
+
+    class(photosyns_type), intent(inout) :: this
+    type(bounds_type), intent(in) :: bounds
+    integer, intent(in) :: num_soilc
+    integer, intent(in) :: filter_soilc(num_soilc)
+
+    this%moss_understory_fpsn_col(bounds%begc:bounds%endc) = 0._r8
+    this%moss_understory_leaf_mr_col(bounds%begc:bounds%endc) = 0._r8
+    call p2c_1d_filter(bounds, num_soilc, filter_soilc, &
+         this%moss_understory_fpsn_patch(bounds%begp:bounds%endp), &
+         this%moss_understory_fpsn_col(bounds%begc:bounds%endc))
+    call p2c_1d_filter(bounds, num_soilc, filter_soilc, &
+         this%moss_understory_leaf_mr_patch(bounds%begp:bounds%endp), &
+         this%moss_understory_leaf_mr_col(bounds%begc:bounds%endc))
+  end subroutine ColumnMossSummary
   !------------------------------------------------------------------------------
   subroutine NewPatchInit (this, p)
     !
@@ -547,6 +638,13 @@ contains
 
     this%psnsun_patch(p) = 0._r8
     this%psnsha_patch(p) = 0._r8
+    this%moss_understory_fpsn_patch(p) = 0._r8
+    this%moss_understory_leaf_mr_patch(p) = 0._r8
+    this%moss_understory_par_patch(p)  = 0._r8
+    this%moss_understory_par_local_patch(p) = 0._r8
+    this%moss_understory_par_top_patch(p) = 0._r8
+    this%moss_understory_par_direct_patch(p) = 0._r8
+    this%moss_understory_par_diffuse_patch(p) = 0._r8
 
     if (use_c13) then
        this%c13_psnsun_patch(p) = 0._r8

@@ -8,7 +8,7 @@ module C14DecayMod
   use elm_varpar             , only : ndecomp_cascade_transitions, nlevdecomp, ndecomp_pools
   use elm_varcon             , only : secspday
   use elm_varctl             , only : spinup_state
-  use CNDecompCascadeConType , only : decomp_cascade_con
+  use CNDecompCascadeConType , only : decomp_cascade_con, spinup_factor_for_column
   use CNStateType            , only : cnstate_type
   use elm_varctl             , only : nu_com
   use ColumnDataType         , only : c14_col_cs
@@ -129,15 +129,15 @@ contains
 
       if (.not. is_active_betr_bgc) then
          do l = 1, ndecomp_pools
-            if ( spinup_state .eq. 1) then
-               ! speed up radioactive decay by the same factor as decomposition so tat SOM ages prematurely in all respects
-               spinup_term = spinup_factor(l)
-            else
-               spinup_term = 1.
-            endif
             do j = 1, nlevdecomp
                do fc = 1,num_soilc
                   c = filter_soilc(fc)
+                  if (spinup_state == 1) then
+                     ! Match radioactive decay to this column's AD factor.
+                     spinup_term = spinup_factor_for_column(c,l)
+                  else
+                     spinup_term = 1._r8
+                  end if
                   if (spinup_term > 1._r8 .and. yr .ge. 40) then
                       decomp_cpools_vr(c,j,l) = decomp_cpools_vr(c,j,l) * (1._r8 - decay_const * &
                           (spinup_term / cnstate_vars%scalaravg_col(c,j)) * dt)

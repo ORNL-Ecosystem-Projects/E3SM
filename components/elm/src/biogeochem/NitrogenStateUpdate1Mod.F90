@@ -6,8 +6,8 @@ module NitrogenStateUpdate1Mod
   ! !USES:
   use shr_kind_mod           , only: r8 => shr_kind_r8
   use elm_varpar             , only : nlevdecomp, ndecomp_pools, ndecomp_cascade_transitions
-  use elm_varpar             , only : crop_prog, i_met_lit, i_cel_lit, i_lig_lit, i_cwd
-  use elm_varctl             , only : iulog
+  use elm_varpar             , only : crop_prog, i_met_lit, i_cel_lit, i_lig_lit, i_moss_lit, i_cwd
+  use elm_varctl             , only : iulog, use_moss_understory, use_microbe_methane
   use elm_varcon             , only : nitrif_n2o_loss_frac
   use pftvarcon              , only : iscft
   use VegetationPropertiesType         , only : veg_vp
@@ -163,6 +163,8 @@ contains
 
                   col_nf%decomp_npools_sourcesink(c,j,i_lig_lit) = &
                        col_nf%phenology_n_to_litr_lig_n(c,j) * dt
+                  if (use_microbe_methane) col_nf%decomp_npools_sourcesink(c,j,i_moss_lit) = &
+                       col_nf%phenology_n_to_moss_litter_n(c,j) * dt
                end if
             end do
          end do
@@ -337,7 +339,9 @@ contains
               ! uptake from soil mineral N pool
               veg_ns%npool(p) = &
                     veg_ns%npool(p) + veg_nf%sminn_to_npool(p)*dt
-              if (nu_com .ne. 'RD') veg_ns%npool(p) = veg_ns%npool(p) + veg_nf%supplement_to_plantn(p)*dt
+              if (nu_com .ne. 'RD' .or. use_moss_understory) then
+                 veg_ns%npool(p) = veg_ns%npool(p) + veg_nf%supplement_to_plantn(p)*dt
+              end if
               if (NFIX_PTASE_plant) veg_ns%npool(p) = veg_ns%npool(p) + veg_nf%nfix_to_plantn(p)*dt
 
               ! deployment from retranslocation pool

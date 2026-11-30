@@ -49,6 +49,8 @@ module filterMod
      integer :: num_soilc                ! number of columns in soil filter 
      integer, pointer :: soilp(:)        ! soil filter (pfts)
      integer :: num_soilp                ! number of pfts in soil filter 
+     integer, pointer :: bgcsoilp(:)     ! soil patches active in vegetation biogeochemistry
+     integer :: num_bgcsoilp             ! number of patches in biological soil filter
 
      integer, pointer :: snowc(:)        ! snow filter (columns) 
      integer :: num_snowc                ! number of columns in snow filter 
@@ -191,6 +193,7 @@ contains
 
        allocate(this_filter(nc)%soilc(bounds%endc-bounds%begc+1))
        allocate(this_filter(nc)%soilp(bounds%endp-bounds%begp+1))
+       allocate(this_filter(nc)%bgcsoilp(bounds%endp-bounds%begp+1))
 
        allocate(this_filter(nc)%snowc(bounds%endc-bounds%begc+1))
        allocate(this_filter(nc)%nosnowc(bounds%endc-bounds%begc+1))
@@ -287,7 +290,7 @@ contains
     integer :: c,l,p       ! column, landunit, pft indices
     integer :: fl          ! lake filter index
     integer :: fnl,fnlu    ! non-lake filter index
-    integer :: fs          ! soil filter index
+    integer :: fs, fb      ! physical and biological soil filter indices
     integer :: fc, fpc     ! crop and perennial crop filter index
     integer :: fnc         ! non-crop filter index
     integer :: f, fn       ! general indices
@@ -370,6 +373,7 @@ contains
     ! Create soil filter at pft-level
 
     fs = 0
+    fb = 0
     do p = bounds%begp,bounds%endp
        t =veg_pp%topounit(p)
        if (top_pp%active(t)) then
@@ -380,9 +384,16 @@ contains
                 this_filter(nc)%soilp(fs) = p
              end if
           end if
+          if (veg_pp%bgc_active(p) .or. include_inactive) then
+             if (veg_pp%is_on_soil_col(p) .or. veg_pp%is_on_crop_col(p)) then
+                fb = fb + 1
+                this_filter(nc)%bgcsoilp(fb) = p
+             end if
+          end if
        end if
     end do
     this_filter(nc)%num_soilp = fs
+    this_filter(nc)%num_bgcsoilp = fb
 
     ! Create column-level hydrology filter (soil and Urban pervious road cols) 
 

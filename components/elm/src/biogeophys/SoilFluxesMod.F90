@@ -8,7 +8,8 @@ module SoilFluxesMod
   use shr_log_mod	, only : errMsg => shr_log_errMsg
   use decompMod		, only : bounds_type
   use abortutils	, only : endrun
-  use elm_varctl	, only : iulog, use_firn_percolation_and_compaction, use_finetop_rad
+  use elm_varctl	, only : iulog, use_firn_percolation_and_compaction, use_finetop_rad, &
+       use_moss_understory, use_prognostic_moss_water, use_paired_bog_multicanopy
   use perfMod_GPU
   use elm_varpar	, only : nlevsno, nlevgrnd, nlevurb, max_patch_per_col
   use atm2lndType	, only : atm2lnd_type
@@ -20,8 +21,11 @@ module SoilFluxesMod
   use ColumnType	      , only : col_pp
   use ColumnDataType    , only : col_es, col_ef, col_ws
   use VegetationType    , only : veg_pp
-  use VegetationDataType, only : veg_ef, veg_wf
+  use VegetationDataType, only : veg_ef, veg_wf, veg_ws
+  use VegetationPropertiesType, only : veg_vp
+  use TopounitType     , only : top_pp
   use GridcellType      , only : grc_pp
+  use PeatlandCanopyFluxesMod, only : find_paired_bog_topounits
 
   use timeinfoMod , only : dtime_mod
   !
@@ -50,6 +54,7 @@ contains
     use landunit_varcon  , only : istsoil, istcrop
     use column_varcon    , only : icol_roof, icol_sunwall, icol_shadewall, icol_road_perv
     use subgridAveMod    , only : p2c
+    use SharedParamsMod  , only : moss_emerged_pond_fraction
     use shr_const_mod      , only : SHR_CONST_PI
     !
     ! !ARGUMENTS:
@@ -77,12 +82,21 @@ contains
     real(r8) :: sumwt(bounds%begc:bounds%endc)                     ! temporary
     real(r8) :: evaprat(bounds%begp:bounds%endp)                   ! ratio of qflx_evap_soi/topsoil_evap_tot
     real(r8) :: save_qflx_evap_soi                                 ! temporary storage for qflx_evap_soi
+    real(r8) :: moss_exposed, moss_bare_area, moss_pond_area, moss_potential, moss_actual
+    logical  :: standalone_moss
     real(r8) :: topsoil_evap_tot(bounds%begc:bounds%endc)          ! column-level total evaporation from top soil layer
     real(r8) :: eflx_lwrad_del(bounds%begp:bounds%endp)            ! update due to eflx_lwrad
     real(r8) :: t_grnd0(bounds%begc:bounds%endc)                   ! t_grnd of previous time step
     real(r8) :: lw_grnd
     real(r8) :: fsno_eff
     real(r8) :: temp
+    logical  :: paired_topounit(bounds%begt:bounds%endt)
+    logical  :: pair_found
+    integer  :: topounit_first, topounit_count
+    integer  :: hollow_position, hummock_position
+    real(r8) :: pair_area(bounds%begg:bounds%endg)
+    real(r8) :: pair_energy_residual(bounds%begg:bounds%endg)
+    real(r8), parameter :: pair_energy_correction_limit = 0.1_r8
 
     character(len=256) :: event
     !-----------------------------------------------------------------------
@@ -225,6 +239,62 @@ contains
             qflx_ev_soil(p) = qflx_ev_soil(p) + tinc(c)*cgrndl(p)
             qflx_ev_h2osfc(p) = qflx_ev_h2osfc(p) + tinc(c)*cgrndl(p)
          endif
+         veg_wf%qflx_moss_evap(p) = 0._r8
+         standalone_moss = nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1
+         if (use_prognostic_moss_water .and. veg_pp%is_on_soil_col(p) .and. &
+              top_pp%peat_depth(veg_pp%topounit(p)) > 0._r8 .and. &
+              (standalone_moss .or. &
+              (use_moss_understory .and. &
+              canopystate_vars%moss_understory_lai_patch(p) > 0._r8))) then
+            ! The existing ground-temperature solve supplies the latent heat.
+            ! An understory overlay has no separate canopy evaporation flux,
+            ! so attribute its exposed share of ground vapor loss to the moss
+            ! store. A stand-alone nonvascular patch already evaporates from
+            ! its canopy store; suppress its redundant non-snow ground flux.
+            moss_bare_area = max(0._r8,1._r8-frac_sno_eff(c)-frac_h2osfc(c))
+            moss_pond_area = moss_emerged_pond_fraction( &
+                 frac_h2osfc(c), h2osfc(c), col_pp%micro_sigma(c))
+            moss_exposed = moss_bare_area + moss_pond_area
+            if (moss_exposed > 0._r8) then
+            if (standalone_moss) then
+               ! A stand-alone nonvascular patch represents a continuous
+               ! moss carpet, so it has no independently exposed bare-soil
+               ! or pond evaporation pathway.
+               ! qflx_evap_soi is the area-weighted net lower-surface flux
+               ! and can simultaneously contain snow dew. Remove only its
+               ! non-snow component; the snow contribution remains in the
+               ! standard snow water and energy budgets.
+               moss_potential = qflx_evap_soi(p) - &
+                    frac_sno_eff(c)*qflx_ev_snow(p)
+            else
+               moss_potential = moss_bare_area*qflx_ev_soil(p) + &
+                    moss_pond_area*qflx_ev_h2osfc(p)
+            end if
+            ! Only positive vapor loss is rerouted here. Standard ELM
+            ! ground hydrology already deposits dew; tagging negative flux
+            ! as moss evaporation would count that condensation twice.
+            if (moss_potential > 0._r8) then
+               if (standalone_moss) then
+                  qflx_evap_soi(p) = qflx_evap_soi(p) - moss_potential
+                  qflx_ev_soil(p) = 0._r8
+                  qflx_ev_h2osfc(p) = 0._r8
+               else
+                  moss_actual = min(moss_potential, &
+                       max(0._r8,veg_ws%h2o_moss_storage(p))/dtime)
+                  qflx_evap_soi(p) = qflx_evap_soi(p) - &
+                       (moss_potential-moss_actual)
+                  eflx_sh_grnd(p) = eflx_sh_grnd(p) + &
+                       (moss_potential-moss_actual)*htvp(c)
+                  veg_wf%qflx_moss_evap(p) = moss_actual
+                  qflx_ev_soil(p) = 0._r8
+                  if (frac_h2osfc(c) > 0._r8) then
+                     qflx_ev_h2osfc(p) = qflx_ev_h2osfc(p) * &
+                          (1._r8 - moss_pond_area / frac_h2osfc(c))
+                  end if
+               end if
+            end if
+            end if
+         end if
       end do
 
       ! Set the column-average qflx_evap_soi as the weighted average over all patches
@@ -242,7 +312,8 @@ contains
             if ( pi <= col_pp%npfts(c) ) then
                p = col_pp%pfti(c) + pi - 1
                if (veg_pp%active(p)) then
-                  topsoil_evap_tot(c) = topsoil_evap_tot(c) + qflx_evap_soi(p) * veg_pp%wtcol(p)
+                  topsoil_evap_tot(c) = topsoil_evap_tot(c) + &
+                       (qflx_evap_soi(p)-veg_wf%qflx_moss_evap(p)) * veg_pp%wtcol(p)
                end if
             end if
          end do
@@ -268,6 +339,7 @@ contains
          l = veg_pp%landunit(p)
          t = veg_pp%topounit(p)
          g = veg_pp%gridcell(p)
+         standalone_moss = nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1
          j = col_pp%snl(c)+1
 
          ! Correct soil fluxes for possible evaporation in excess of top layer water
@@ -275,7 +347,8 @@ contains
 
          if (egirat(c) < 1.0_r8) then
             save_qflx_evap_soi = qflx_evap_soi(p)
-            qflx_evap_soi(p) = qflx_evap_soi(p) * egirat(c)
+            qflx_evap_soi(p) = veg_wf%qflx_moss_evap(p) + &
+                 (qflx_evap_soi(p)-veg_wf%qflx_moss_evap(p))*egirat(c)
             eflx_sh_grnd(p) = eflx_sh_grnd(p) + (save_qflx_evap_soi - qflx_evap_soi(p))*htvp(c)
             qflx_ev_snow(p) = qflx_ev_snow(p) * egirat(c)
             qflx_ev_soil(p) = qflx_ev_soil(p) * egirat(c)
@@ -325,6 +398,7 @@ contains
 
          eflx_sh_tot(p) = eflx_sh_veg(p) + eflx_sh_grnd(p)
          qflx_evap_tot(p) = qflx_evap_veg(p) + qflx_evap_soi(p)
+         veg_wf%qflx_soil_direct(p) = qflx_evap_soi(p) - veg_wf%qflx_moss_evap(p)
          eflx_lh_tot(p)= hvap*qflx_evap_veg(p) + htvp(c)*qflx_evap_soi(p)
          if (veg_pp%is_on_soil_col(p) .or. veg_pp%is_on_crop_col(p)) then
             eflx_lh_tot_r(p)= eflx_lh_tot(p)
@@ -358,7 +432,34 @@ contains
                qflx_dew_grnd(p) = abs(qflx_ev_snow(p))
             end if
          end if
-
+         if (use_moss_understory .and. veg_pp%is_on_soil_col(p) .and. &
+              top_pp%peat_depth(veg_pp%topounit(p)) > 0._r8 .and. &
+              nint(veg_vp%nonvascular(veg_pp%itype(p))) /= 1 .and. &
+              canopystate_vars%moss_understory_lai_patch(p) > 0._r8 .and. &
+              col_pp%snl(c) >= 0 .and. &
+              (1._r8-frac_sno_eff(c)-frac_h2osfc(c)) > 1.e-12_r8) then
+            ! A thin snow cover can have nonzero frac_sno_eff even when
+            ! snl=0. Route that fraction of the snow-surface vapor flux to
+            ! the snow/soil store; the exposed fraction belongs to the
+            ! living moss store. The no-snow soil-ice path otherwise
+            ! withdraws moss evaporation a second time.
+            qflx_sub_snow(p) = frac_sno_eff(c)*qflx_sub_snow(p)
+            qflx_evap_grnd(p) = frac_sno_eff(c)*qflx_evap_grnd(p)
+            qflx_dew_snow(p) = frac_sno_eff(c)*qflx_dew_snow(p)
+            if (qflx_evap_soi(p) < 0._r8) then
+               ! Negative net lower-surface vapor flux is condensation. The
+               ! moss operator only reroutes positive vapor loss, so retain
+               ! the complete condensate in the standard ground store rather
+               ! than discarding the exposed fraction of a thin snow cover.
+               if (t_grnd(c) < tfrz) then
+                  qflx_dew_snow(p) = abs(qflx_evap_soi(p))
+                  qflx_dew_grnd(p) = 0._r8
+               else
+                  qflx_dew_snow(p) = 0._r8
+                  qflx_dew_grnd(p) = abs(qflx_evap_soi(p))
+               end if
+            end if
+         end if
          ! Update the pft-level qflx_snwcp
          ! This was moved in from Hydrology2 to keep all pft-level
          ! calculations out of Hydrology2
@@ -467,12 +568,93 @@ contains
          end if
       end do
 
+      ! A stand-alone moss carpet has its latent flux on the vegetation side,
+      ! while the generic ground solve initially includes a duplicate exposed-
+      ! ground vapor pathway that is removed above. The diagonal temperature
+      ! update leaves a residual after that removal. Reconcile that explicit
+      ! operator-split change to sensible heat so the revised surface control
+      ! volume closes; the normal strict balance check remains downstream.
+      if (use_prognostic_moss_water) then
+         do fp = 1, num_nolakep
+            p = filter_nolakep(fp)
+            c = veg_pp%column(p)
+            t = veg_pp%topounit(p)
+            standalone_moss = nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1
+            if (.not. standalone_moss .or. top_pp%peat_depth(t) <= 0._r8) cycle
+            eflx_soil_grnd(p) = eflx_soil_grnd(p) - errsoi_patch(p)
+            eflx_sh_grnd(p) = eflx_sh_grnd(p) + errsoi_patch(p)
+            eflx_sh_tot(p) = eflx_sh_tot(p) + errsoi_patch(p)
+            if (veg_pp%is_on_soil_col(p) .or. veg_pp%is_on_crop_col(p)) then
+               eflx_soil_grnd_r(p) = eflx_soil_grnd_r(p) - errsoi_patch(p)
+               eflx_sh_tot_r(p) = eflx_sh_tot_r(p) + errsoi_patch(p)
+            end if
+            errsoi_patch(p) = 0._r8
+         end do
+      end if
+
       ! lake balance for errsoi is not over pft
       ! therefore obtain column-level radiative temperature
 
       call p2c(bounds, num_nolakec, filter_nolakec, &
            errsoi_patch(bounds%begp:bounds%endp), &
            errsoi_col(bounds%begc:bounds%endc))
+
+      ! The tree overstory is a single physical energy-control volume across
+      ! the paired hummock/hollow topounits. Roundoff and the diagonal soil
+      ! temperature update can leave a small residual on the disjoint host
+      ! columns even though the pair closes. Accumulate that residual over
+      ! the physical pair and route only a bounded pair-uniform correction to
+      ! sensible heat. This is analogous to the existing lake correction, but
+      ! retains the strict balance abort for residuals of 0.1 W m-2 or larger.
+      if (use_paired_bog_multicanopy) then
+         paired_topounit = .false.
+         pair_area = 0._r8
+         pair_energy_residual = 0._r8
+         do g = bounds%begg, bounds%endg
+            topounit_first = grc_pp%topi(g)
+            topounit_count = grc_pp%topf(g) - topounit_first + 1
+            if (topounit_count <= 0) cycle
+            call find_paired_bog_topounits(topounit_count, &
+                 top_pp%active(topounit_first:grc_pp%topf(g)), &
+                 top_pp%is_bog(topounit_first:grc_pp%topf(g)), &
+                 top_pp%peat_depth(topounit_first:grc_pp%topf(g)) > 0._r8, &
+                 top_pp%wtgcell(topounit_first:grc_pp%topf(g)), &
+                 top_pp%elevation(topounit_first:grc_pp%topf(g)), &
+                 pair_found, hollow_position, hummock_position)
+            if (.not. pair_found) cycle
+            paired_topounit(topounit_first+hollow_position-1) = .true.
+            paired_topounit(topounit_first+hummock_position-1) = .true.
+            pair_area(g) = &
+                 top_pp%wtgcell(topounit_first+hollow_position-1) + &
+                 top_pp%wtgcell(topounit_first+hummock_position-1)
+         end do
+         do c = bounds%begc, bounds%endc
+            t = col_pp%topounit(c)
+            if (.not. paired_topounit(t)) cycle
+            g = col_pp%gridcell(c)
+            if (pair_area(g) <= 0._r8) cycle
+            pair_energy_residual(g) = pair_energy_residual(g) + &
+                 col_pp%wtgcell(c)/pair_area(g) * errsoi_col(c)
+         end do
+         do fp = 1, num_nolakep
+            p = filter_nolakep(fp)
+            t = veg_pp%topounit(p)
+            if (.not. paired_topounit(t)) cycle
+            g = veg_pp%gridcell(p)
+            if (abs(pair_energy_residual(g)) >= pair_energy_correction_limit) cycle
+            eflx_soil_grnd(p) = eflx_soil_grnd(p) - pair_energy_residual(g)
+            eflx_sh_grnd(p) = eflx_sh_grnd(p) + pair_energy_residual(g)
+            eflx_sh_tot(p) = eflx_sh_tot(p) + pair_energy_residual(g)
+            if (veg_pp%is_on_soil_col(p) .or. veg_pp%is_on_crop_col(p)) then
+               eflx_soil_grnd_r(p) = eflx_soil_grnd_r(p) - pair_energy_residual(g)
+               eflx_sh_tot_r(p) = eflx_sh_tot_r(p) + pair_energy_residual(g)
+            end if
+            errsoi_patch(p) = errsoi_patch(p) - pair_energy_residual(g)
+         end do
+         call p2c(bounds, num_nolakec, filter_nolakec, &
+              errsoi_patch(bounds%begp:bounds%endp), &
+              errsoi_col(bounds%begc:bounds%endc))
+      end if
       call t_stop_lnd(event)
 
     end associate

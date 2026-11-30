@@ -64,7 +64,7 @@ module VegetationPropertiesType
      real(r8), pointer :: fr_fcel       (:) => null()  ! fine root litter cellulose fraction
      real(r8), pointer :: fr_flig       (:) => null()  ! fine root litter lignin fraction
      real(r8), pointer :: leaf_long     (:) => null()  ! leaf longevity (yrs)
-     real(r8), pointer :: leaf_offset_senescence_fraction (:) => null() ! displayed leaf loss per seasonal offset
+     real(r8), pointer :: leaf_offset_senescence_fraction (:) => null() ! displayed leaf and fine-root loss per seasonal offset
      real(r8), pointer :: froot_long    (:) => null()  ! fine root longevity (yrs)
      real(r8), pointer :: evergreen     (:) => null()  ! binary flag for evergreen leaf habit (0 or 1)
      real(r8), pointer :: stress_decid  (:) => null()  ! binary flag for stress-deciduous leaf habit (0 or 1)

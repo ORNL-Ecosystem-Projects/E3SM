@@ -766,10 +766,47 @@ If TRUE, fineTOP radiation parameterization will be activated, which considers t
 </entry>
 <!-- End fineTOP radiation parameterization -->
 
-<entry id="use_shrub_moss_shading" type="logical" category="elm_physics"
+<entry id="use_moss_understory" type="logical" category="elm_physics"
        group="elm_inparm" valid_values="" value=".false.">
-If TRUE, attenuate PAR received by moss PFTs using a Beer-Lambert transmission
-calculated from the area-weighted LAI of shrub PFTs in the same topounit.
+If TRUE, solve a moss lower surface beneath vegetated peatland patches.
+SP uses a prescribed moss LAI stream. In CN, the zero-physical-area PFT-18
+patch is active in vegetation biogeochemistry with additive biological column
+weights. Requires prognostic moss water; not supported with FATES, BeTR, or C13.
+</entry>
+
+<entry id="use_shared_bog_tree_moss_shading" type="logical" category="elm_physics"
+       group="elm_inparm" valid_values="" value=".false.">
+If TRUE, use one bog-area-weighted tree transmission for understory moss
+photosynthesis on bog topounits. Host canopy radiation and energy remain
+patch-local. Requires use_moss_understory. This is a carbon-feedback
+sensitivity option, not a conservative shared-canopy radiation solve.
+</entry>
+
+<entry id="use_shared_bog_shrub_moss_shading" type="logical" category="elm_physics"
+       group="elm_inparm" valid_values="" value=".false.">
+If TRUE, use one bog-area-weighted shrub optical depth for understory moss
+photosynthesis on bog topounits. The shrub canopy is shared across hummock and
+hollow, while their shrub biomass and host canopy energy remain local.
+Requires use_shared_bog_tree_moss_shading. This is a carbon-feedback
+sensitivity option, not a conservative shared-canopy radiation solve.
+</entry>
+
+<entry id="use_paired_bog_multicanopy" type="logical" category="elm_physics"
+       group="elm_inparm" valid_values="" value=".false.">
+If TRUE, use the experimental shared canopy-air iteration only on gridcells
+with exactly two active, positive-area, peat-bearing bog topounits. Elevation
+identifies the lower hollow and upper hummock. Fen, upland, isolated bog, and
+ambiguous multi-bog configurations remain on the legacy patch-local pathway.
+Requires use_humhol and use_moss_understory.
+</entry>
+
+<entry id="bog_tree_gap_fraction" type="real" category="elm_physics"
+       group="elm_inparm" valid_values="" value="0.25">
+Fraction of the bog moss surface with a clear view through the shared tree
+canopy. The remaining fraction receives the calculated tree transmission.
+Shrub shading applies to both fractions. Only used when
+use_shared_bog_tree_moss_shading is enabled; set to zero for the previous
+shared-shading calculation.
 </entry>
 
 <entry id="use_surface_structure_shading" type="logical" category="elm_physics"
@@ -944,7 +981,24 @@ Toggle to turn on the VIC hydrologic parameterizations
        group="elm_inparm" valid_values="" value=".false.">
 If TRUE, enable peatland topounit lateral water exchange. This option is
 disabled by default so standard ELM configurations retain their existing
-behavior.
+behavior. Fen and bog topounits with positive peat depth are represented as
+flat surfaces: positive H2OSFC covers the whole topounit. Effective FSAT
+transitions linearly from one to zero as the water table falls through the
+first soil layer, then remains zero at greater depth.
+</entry>
+
+<entry id="use_peatland_layered_lateral_flow" type="logical" category="physics"
+       group="elm_inparm" valid_values="" value=".false.">
+If TRUE, exchange liquid water between corresponding soil layers of connected
+peatland topounits using hydraulic-head differences and relative elevations.
+The explicit exchange follows the vertical Richards solve and assumes a
+representative strip width equal to the prescribed topounit center distance
+when converting layer sidewall flow to ground-area flux. Only pairs with water
+tables inside both resolved soil profiles exchange water. Ponded water on a
+lower connected topounit can enter wetted soil layers in the higher flank, with
+the transfer limited by the pond store and receiving pore space. This experimental option
+replaces the existing water-table-based topounit exchange while enabled; the
+existing exchange remains the default. Requires use_humhol.
 </entry>
 
 <entry id="use_fen_bog_drainage" type="logical" category="physics"
@@ -956,6 +1010,17 @@ does not change bog identity, saturated fraction, vegetation, or lateral-routing
 topology. It requires use_humhol and is disabled by default; regional cases must
 opt in explicitly rather than being classified by their number of active
 topounits.
+</entry>
+
+<entry id="use_lowest_topounit_ksat_drainage" type="logical" category="physics"
+       group="elm_inparm" valid_values="" value=".false.">
+If TRUE, only the lowest active peat-bearing topounit in each grid cell has
+external peat baseflow. Its maximum rate is rsub_top_globalmax_peat, scaled by
+the saturated hydraulic conductivity of the layer containing its water table
+relative to the top soil layer. Drainage stops below its prescribed outlet
+depth; the existing ice impedance still applies. Other peat topounits have
+zero external baseflow and must transfer water laterally or at the surface.
+Requires use_humhol and use_fen_bog_drainage. Disabled by default.
 </entry>
 
 <entry id="use_peatland_roots" type="logical" category="physics"
@@ -990,6 +1055,28 @@ represent persistent film and hyaline-cell connectivity. This option requires
 use_humhol and defaults to TRUE when use_humhol is enabled. Set it explicitly
 to FALSE to retain the historical diagnostic mapping from layers 3--4 liquid
 volumetric water content to moss water content.
+</entry>
+
+<entry id="use_moss_topsoil_ice_limitation" type="logical" category="physics"
+       group="elm_inparm" valid_values="" value=".false.">
+Experimental peatland moss photosynthesis sensitivity. Scale the moss
+tissue-water photosynthesis factor by the liquid fraction of water in the top
+soil layer, SOILLIQ/(SOILLIQ+SOILICE). This is an instantaneous proxy for
+capitulum thaw, not a prognostic moss ice store; it does not freeze or thaw
+water in the moss mass or alter the energy budget. Defaults to TRUE when
+use_humhol is enabled and FALSE otherwise; an explicit setting takes priority.
+</entry>
+
+<entry id="use_moss_separate_respiration_stress" type="logical" category="physics"
+       group="elm_inparm" valid_values="" value=".false.">
+Experimental peatland moss leaf-respiration moisture response. If TRUE,
+calculate leaf maintenance respiration stress separately from the
+photosynthesis/VPD response, using moss_leaf_mr_dry_fraction and
+moss_leaf_mr_full_water_content from the parameter file. Fine-root
+maintenance respiration is unchanged. With topsoil ice limitation enabled,
+the separate leaf response is also scaled by the topsoil liquid fraction.
+Defaults to TRUE when use_humhol is enabled and FALSE otherwise; set FALSE
+explicitly to retain the previous shared-scalar behavior.
 </entry>
 
 <entry id="use_peatland_vertical_transport" type="logical" category="physics"

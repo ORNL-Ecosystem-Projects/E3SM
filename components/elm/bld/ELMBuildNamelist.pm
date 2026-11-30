@@ -2341,6 +2341,18 @@ sub setup_logic_peatland_roots {
     add_default($test_files, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
                 'use_prognostic_moss_water', 'val'=>$value);
   }
+  if ( ! defined($nl->get_value('use_moss_topsoil_ice_limitation')) ) {
+    my $use_humhol = $nl->get_value('use_humhol') || '.false.';
+    my $value = ($use_humhol =~ /true/i) ? '.true.' : '.false.';
+    add_default($test_files, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+                'use_moss_topsoil_ice_limitation', 'val'=>$value);
+  }
+  if ( ! defined($nl->get_value('use_moss_separate_respiration_stress')) ) {
+    my $use_humhol = $nl->get_value('use_humhol') || '.false.';
+    my $value = ($use_humhol =~ /true/i) ? '.true.' : '.false.';
+    add_default($test_files, $nl_flags->{'inputdata_rootdir'}, $definition, $defaults, $nl,
+                'use_moss_separate_respiration_stress', 'val'=>$value);
+  }
   if (value_is_true($nl->get_value('use_moss_capillary_nutrients')) &&
       !value_is_true($nl->get_value('use_peatland_roots'))) {
     fatal_error("use_moss_capillary_nutrients=.true. requires use_peatland_roots=.true.\n");

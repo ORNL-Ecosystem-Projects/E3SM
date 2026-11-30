@@ -11,7 +11,7 @@ module NitrogenDynamicsMod
   use shr_kind_mod        , only : r8 => shr_kind_r8
   use decompMod           , only : bounds_type
   use elm_varcon          , only : dzsoi_decomp, zisoi
-  use elm_varctl          , only : use_vertsoilc, use_fan, use_humhol
+  use elm_varctl          , only : use_vertsoilc, use_fan, use_humhol, use_moss_understory
   use subgridAveMod       , only : p2c, p2c_1d_filter
   use atm2lndType         , only : atm2lnd_type
   use CNStateType         , only : cnstate_type
@@ -52,6 +52,7 @@ module NitrogenDynamicsMod
      real(r8) :: sf      ! soluble fraction of mineral N (unitless)
      real(r8) :: sf_no3  ! soluble fraction of NO3 (unitless)
      real(r8) :: moss_nfix_npp_fraction ! fraction of new moss biomass N supplied by fixation
+     real(r8) :: moss_ndep_full_cover_capture_fraction ! deposition intercepted by a continuous moss carpet
   end type CNNDynamicsParamsType
 
   type(CNNDynamicsParamsType), public ::  CNNDynamicsParamsInst
@@ -121,6 +122,15 @@ contains
     end if
     CNNDynamicsParamsInst%moss_nfix_npp_fraction = tempr
 
+    call ncd_io(varname='moss_ndep_full_cover_capture_fraction',data=tempr, &
+         flag='read', ncid=ncid, readvar=readv)
+    if (.not. readv) tempr = 0.95_r8
+    if (tempr < 0._r8 .or. tempr > 1._r8) then
+       call endrun(msg='moss_ndep_full_cover_capture_fraction must be between zero and one'// &
+            errMsg(__FILE__, __LINE__))
+    end if
+    CNNDynamicsParamsInst%moss_ndep_full_cover_capture_fraction = tempr
+
   end subroutine readNitrogenDynamicsParams
 
   !-----------------------------------------------------------------------
@@ -142,14 +152,18 @@ contains
     integer :: g,c,p                   ! indices
     integer :: begc, endc
     real(r8) :: moss_column_lai
+    real(r8) :: moss_column_cover
+    real(r8) :: moss_patch_lai
     real(r8) :: moss_ndep_fraction
     real(r8) :: total_ndep_flux
+    logical :: has_moss_overlay
     real(r8), parameter :: k_intercept = 1.2_r8
     !-----------------------------------------------------------------------
 
     associate(&
          forc_ndep     =>  atm2lnd_vars%forc_ndep_grc           , & ! Input:  [real(r8) (:)]  nitrogen deposition rate (gN/m2/s)
          elai          =>  canopystate_vars%elai_patch          , & ! Input:  [real(r8) (:)] exposed leaf area index
+         tlai          =>  canopystate_vars%tlai_patch          , & ! Input:  [real(r8) (:)] total leaf area index
          ndep_to_npool =>  veg_nf%ndep_to_npool                 , & ! Output: [real(r8) (:)] intercepted atmospheric N deposition
          ndep_to_sminn =>  col_nf%ndep_to_sminn   & ! Output: [real(r8) (:)]
          )
@@ -170,23 +184,55 @@ contains
 
          if (use_humhol) then
             moss_column_lai = 0._r8
-            do p = col_pp%pfti(c), col_pp%pftf(c)
-               if (veg_pp%active(p) .and. &
-                   nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
-                  moss_column_lai = moss_column_lai + elai(p) * veg_pp%wtcol(p)
-               end if
-            end do
-
-            if (moss_column_lai > 0._r8) then
-               moss_ndep_fraction = 1._r8 - exp(-k_intercept * moss_column_lai)
-               ndep_to_sminn(c) = total_ndep_flux * (1._r8 - moss_ndep_fraction)
+            moss_column_cover = 0._r8
+            has_moss_overlay = .false.
+            if (use_moss_understory) then
+               do p = col_pp%pfti(c), col_pp%pftf(c)
+                  has_moss_overlay = has_moss_overlay .or. veg_pp%is_moss_bgc_overlay(p)
+               end do
+            end if
+            if (has_moss_overlay) then
+               moss_column_cover = 1._r8
+               ! Understory leaf area is carried by the physical hosts, while
+               ! the intercepted N belongs to one biological moss patch.
+               do p = col_pp%pfti(c), col_pp%pftf(c)
+                  if (veg_pp%active(p)) moss_column_lai = moss_column_lai + &
+                       canopystate_vars%moss_understory_lai_patch(p) * veg_pp%wtcol(p)
+               end do
+            else
                do p = col_pp%pfti(c), col_pp%pftf(c)
                   if (veg_pp%active(p) .and. &
                       nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
+                     moss_patch_lai = elai(p)
+                     if (use_moss_understory) moss_patch_lai = tlai(p)
+                     moss_column_lai = moss_column_lai + moss_patch_lai * veg_pp%wtcol(p)
+                     moss_column_cover = moss_column_cover + veg_pp%wtcol(p)
+                  end if
+               end do
+            end if
+
+            if (moss_column_lai > 0._r8) then
+               if (use_moss_understory) then
+                  ! In the full-cover understory mode, physical moss cover
+                  ! controls deposition capture; LAI only tests whether live
+                  ! moss remains. A moss overlay covers its entire peat column.
+                  moss_ndep_fraction = CNNDynamicsParamsInst%moss_ndep_full_cover_capture_fraction * &
+                       min(1._r8, moss_column_cover)
+               else
+                  moss_ndep_fraction = 1._r8 - exp(-k_intercept * moss_column_lai)
+               end if
+               ndep_to_sminn(c) = total_ndep_flux * (1._r8 - moss_ndep_fraction)
+               do p = col_pp%pfti(c), col_pp%pftf(c)
+                  if (has_moss_overlay .and. veg_pp%is_moss_bgc_overlay(p)) then
+                     ndep_to_npool(p) = total_ndep_flux * moss_ndep_fraction / veg_pp%bgc_wtcol(p)
+                  else if (.not. has_moss_overlay .and. veg_pp%active(p) .and. &
+                      nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
                      ! LAI-weighted patch flux; column weighting recovers the
                      ! intercepted fraction exactly even with multiple moss PFTs.
+                     moss_patch_lai = elai(p)
+                     if (use_moss_understory) moss_patch_lai = tlai(p)
                      ndep_to_npool(p) = total_ndep_flux * moss_ndep_fraction * &
-                          elai(p) / moss_column_lai
+                          moss_patch_lai / moss_column_lai
                   end if
                end do
             end if
@@ -306,7 +352,7 @@ contains
 
     do fp = 1, num_soilp
        p = filter_soilp(fp)
-       if (.not. veg_pp%active(p)) cycle
+       if (.not. veg_pp%bgc_active(p)) cycle
        if (nint(veg_vp%nonvascular(veg_pp%itype(p))) /= 1) cycle
        veg_nf%moss_nfix_to_npool(p) = CNNDynamicsParamsInst%moss_nfix_npp_fraction * &
             max(0._r8, veg_nf%npool_to_leafn(p) + veg_nf%npool_to_frootn(p) + &
@@ -713,7 +759,7 @@ contains
           ecosysn_sum = 0._r8
           !$acc loop vector reduction(+:sminn_sum,ecosysn_sum)
           do p = col_pp%pfti(c), col_pp%pftf(c)
-              if (veg_pp%active(p).and. (veg_pp%itype(p) .ne. noveg)) then
+              if (veg_pp%bgc_active(p).and. (veg_pp%itype(p) .ne. noveg)) then
                   ! calculate c cost of n2 fixation: fisher 2010 gbc doi:10.1029/2009gb003621
                   r_fix = -6.25_r8*(exp(-3.62_r8 + 0.27_r8*(t_soi10cm_col(c)-273.15_r8)*(1.0_r8-0.5_r8&
                        *(t_soi10cm_col(c)-273.15_r8)/25.15_r8))-2.0_r8)
@@ -730,13 +776,13 @@ contains
                   nfix_tmp = vmax_nfix(veg_pp%itype(p)) * frootc(p) * cn_scalar(p) *f_nodule * t_scalar(c,1) * &
                              N2_aq/ (N2_aq + km_nfix(veg_pp%itype(p)))
                   if (NFIX_PTASE_plant) then
-                     sminn_sum = sminn_sum + nfix_tmp  * veg_pp%wtcol(p) * (1._r8-veg_vp%alpha_nfix(veg_pp%itype(p)))
+                     sminn_sum = sminn_sum + nfix_tmp  * veg_pp%bgc_wtcol(p) * (1._r8-veg_vp%alpha_nfix(veg_pp%itype(p)))
                      nfix_to_plantn(p) = nfix_tmp * veg_vp%alpha_nfix(veg_pp%itype(p))
-                     ecosysn_sum = ecosysn_sum + nfix_tmp  * veg_pp%wtcol(p)
+                     ecosysn_sum = ecosysn_sum + nfix_tmp  * veg_pp%bgc_wtcol(p)
                   else
-                     sminn_sum = sminn_sum + nfix_tmp  * veg_pp%wtcol(p)
+                     sminn_sum = sminn_sum + nfix_tmp  * veg_pp%bgc_wtcol(p)
                      nfix_to_plantn(p) = 0.0_r8
-                     ecosysn_sum = ecosysn_sum + nfix_tmp  * veg_pp%wtcol(p)
+                     ecosysn_sum = ecosysn_sum + nfix_tmp  * veg_pp%bgc_wtcol(p)
                   end if
               end if
           end do

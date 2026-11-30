@@ -13,8 +13,8 @@ module MicrobeDecompMod
   use abortutils             , only : endrun
   use decompMod              , only : bounds_type
   use elm_varpar             , only : nlevdecomp, i_met_lit, i_cel_lit, i_lig_lit, i_cwd
-  use elm_varpar             , only : i_bacteria, i_fungi, i_dom
-  use CNDecompCascadeConType , only : decomp_cascade_con
+  use elm_varpar             , only : i_bacteria, i_fungi, i_dom, i_moss_lit
+  use CNDecompCascadeConType , only : decomp_cascade_con, initial_cn_ratio_for_column
   use CNStateType            , only : cnstate_type
   use ColumnType             , only : col_pp
   use VegetationType         , only : veg_pp
@@ -24,8 +24,8 @@ module MicrobeDecompMod
   save
   private
 
-  integer, parameter, public :: microbe_decomp_npools = 11
-  integer, parameter, public :: microbe_decomp_ntransitions = 47
+  integer, parameter, public :: microbe_decomp_npools = 12
+  integer, parameter, public :: microbe_decomp_ntransitions = 51
 
   type, public :: MicrobeDecompParamsType
      ! PFT-indexed daily turnover probabilities and pathway parameters.
@@ -313,13 +313,16 @@ contains
 
   !-----------------------------------------------------------------------
   subroutine initMicrobeDecompCascade(bounds, cnstate_vars, cn_s1, cn_s2, cn_s3, cn_s4, &
-       cp_s1, cp_s2, cp_s3, cp_s4, cwd_fcel, cwd_flig, spinup_vector)
+       cp_s1, cp_s2, cp_s3, cp_s4, cwd_fcel, cwd_flig, spinup_vector, &
+       peat_cn, peat_cp, peat_spinup_vector, moss_spinup_factor)
     type(bounds_type), intent(in) :: bounds
     type(cnstate_type), intent(inout) :: cnstate_vars
     real(r8), intent(in) :: cn_s1, cn_s2, cn_s3, cn_s4
     real(r8), intent(in) :: cp_s1, cp_s2, cp_s3, cp_s4
     real(r8), intent(in) :: cwd_fcel, cwd_flig
     real(r8), intent(in) :: spinup_vector(:)
+    real(r8), intent(in) :: peat_cn(4), peat_cp(4), peat_spinup_vector(:)
+    real(r8), intent(in) :: moss_spinup_factor
 
     integer :: c
     integer :: pft
@@ -327,12 +330,18 @@ contains
     real(r8) :: respirations(microbe_decomp_ntransitions)
 
     call initialize_pool_metadata(cn_s1, cn_s2, cn_s3, cn_s4, cp_s1, cp_s2, cp_s3, cp_s4, &
-         spinup_vector)
+         spinup_vector, moss_spinup_factor)
+    decomp_cascade_con%initial_cn_ratio_peat(:) = decomp_cascade_con%initial_cn_ratio(:)
+    decomp_cascade_con%initial_cp_ratio_peat(:) = decomp_cascade_con%initial_cp_ratio(:)
+    decomp_cascade_con%spinup_factor_peat(:) = decomp_cascade_con%spinup_factor(:)
+    decomp_cascade_con%initial_cn_ratio_peat(5:8) = peat_cn(:)
+    decomp_cascade_con%initial_cp_ratio_peat(5:8) = peat_cp(:)
+    decomp_cascade_con%spinup_factor_peat(i_lig_lit) = peat_spinup_vector(3)
     call initialize_transition_metadata()
 
     do c = bounds%begc, bounds%endc
        pft = dominant_column_pft(c)
-       call build_column_pathways(pft, cwd_fcel, cwd_flig, fractions, respirations)
+       call build_column_pathways(c, pft, cwd_fcel, cwd_flig, fractions, respirations)
        call validateMicrobeDecompDonorClosure(fractions)
        cnstate_vars%pathfrac_decomp_cascade_col(c,1:nlevdecomp,:) = &
             spread(fractions, dim=1, ncopies=nlevdecomp)
@@ -344,10 +353,11 @@ contains
 
   !-----------------------------------------------------------------------
   subroutine initialize_pool_metadata(cn_s1, cn_s2, cn_s3, cn_s4, cp_s1, cp_s2, cp_s3, cp_s4, &
-       spinup_vector)
+       spinup_vector, moss_spinup_factor)
     real(r8), intent(in) :: cn_s1, cn_s2, cn_s3, cn_s4
     real(r8), intent(in) :: cp_s1, cp_s2, cp_s3, cp_s4
     real(r8), intent(in) :: spinup_vector(:)
+    real(r8), intent(in) :: moss_spinup_factor
 
     integer, parameter :: i_soil1 = 5
     integer, parameter :: i_soil2 = 6
@@ -382,11 +392,14 @@ contains
     call set_pool(i_dom, 'dom', 'DOM', 'dissolved organic C', 'DOM', &
          .false., .false., .false., .true., MicrobeDecompParamsInst%cn_dom, &
          MicrobeDecompParamsInst%cp_dom, MicrobeDecompParamsInst%dom_initial_c)
+    call set_pool(i_moss_lit, 'mosslitr', 'MOSSLITR', 'moss litter', 'ML', &
+         .true., .true., .false., .false., 90._r8, 900._r8, 0._r8)
 
     decomp_cascade_con%is_metabolic(i_met_lit) = .true.
     decomp_cascade_con%is_cellulose(i_cel_lit) = .true.
     decomp_cascade_con%is_lignin(i_lig_lit) = .true.
     decomp_cascade_con%is_litter(i_atm) = .true.
+    decomp_cascade_con%is_litter(i_moss_lit) = .true.
     decomp_cascade_con%is_dissolved(i_dom) = .true.
     decomp_cascade_con%is_microbial_biomass(i_bacteria) = .true.
     decomp_cascade_con%is_microbial_biomass(i_fungi) = .true.
@@ -403,6 +416,7 @@ contains
     decomp_cascade_con%spinup_factor(i_bacteria) = 1._r8
     decomp_cascade_con%spinup_factor(i_fungi) = 1._r8
     decomp_cascade_con%spinup_factor(i_dom) = 1._r8
+    decomp_cascade_con%spinup_factor(i_moss_lit) = moss_spinup_factor
 
   contains
 
@@ -489,6 +503,10 @@ contains
     call set_transition(45, 'S2DOM', i_soil2,    i_dom)
     call set_transition(46, 'S3DOM', i_soil3,    i_dom)
     call set_transition(47, 'S4DOM', i_soil4,    i_dom)
+    call set_transition(48, 'MLB',   i_moss_lit, i_bacteria)
+    call set_transition(49, 'MLF',   i_moss_lit, i_fungi)
+    call set_transition(50, 'MLS3',  i_moss_lit, i_soil3)
+    call set_transition(51, 'MLDOM', i_moss_lit, i_dom)
 
   contains
 
@@ -504,8 +522,8 @@ contains
   end subroutine initialize_transition_metadata
 
   !-----------------------------------------------------------------------
-  subroutine build_column_pathways(pft, cwd_fcel, cwd_flig, fractions, respirations)
-    integer, intent(in) :: pft
+  subroutine build_column_pathways(c, pft, cwd_fcel, cwd_flig, fractions, respirations)
+    integer, intent(in) :: c, pft
     real(r8), intent(in) :: cwd_fcel, cwd_flig
     real(r8), intent(out) :: fractions(microbe_decomp_ntransitions)
     real(r8), intent(out) :: respirations(microbe_decomp_ntransitions)
@@ -533,21 +551,25 @@ contains
          MicrobeDecompParamsInst%l3s3_f, pft, cue_from_cn(90._r8), &
          fractions(9), fractions(10), fractions(11), fractions(43), &
          respirations(9), respirations(10))
+    call substrate_paths(90._r8, MicrobeDecompParamsInst%l3dom_f, &
+         MicrobeDecompParamsInst%l3s3_f, pft, cue_from_cn(90._r8), &
+         fractions(48), fractions(49), fractions(50), fractions(51), &
+         respirations(48), respirations(49))
 
-    call substrate_paths(decomp_cascade_con%initial_cn_ratio(5), MicrobeDecompParamsInst%s1dom_f, &
+    call substrate_paths(initial_cn_ratio_for_column(c,5), MicrobeDecompParamsInst%s1dom_f, &
          MicrobeDecompParamsInst%s1s2_f, pft, MicrobeDecompParamsInst%m_rf_s1m(pft), &
          fractions(12), fractions(13), fractions(14), fractions(44), &
          respirations(12), respirations(13))
-    call substrate_paths(decomp_cascade_con%initial_cn_ratio(6), MicrobeDecompParamsInst%s2dom_f, &
+    call substrate_paths(initial_cn_ratio_for_column(c,6), MicrobeDecompParamsInst%s2dom_f, &
          MicrobeDecompParamsInst%s2s3_f, pft, MicrobeDecompParamsInst%m_rf_s2m(pft), &
          fractions(15), fractions(16), fractions(17), fractions(45), &
          respirations(15), respirations(16))
-    call substrate_paths(decomp_cascade_con%initial_cn_ratio(7), MicrobeDecompParamsInst%s3dom_f, &
+    call substrate_paths(initial_cn_ratio_for_column(c,7), MicrobeDecompParamsInst%s3dom_f, &
          MicrobeDecompParamsInst%s3s4_f, pft, MicrobeDecompParamsInst%m_rf_s3m(pft), &
          fractions(18), fractions(19), fractions(20), fractions(46), &
          respirations(18), respirations(19))
 
-    call microbial_allocation(decomp_cascade_con%initial_cn_ratio(8), pft, &
+    call microbial_allocation(initial_cn_ratio_for_column(c,8), pft, &
          bacteria_fraction, fungi_fraction)
     residual = 1._r8 - MicrobeDecompParamsInst%s4dom_f
     fractions(21) = bacteria_fraction * residual

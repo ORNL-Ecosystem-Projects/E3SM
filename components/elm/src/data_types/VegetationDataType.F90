@@ -21,13 +21,13 @@ module VegetationDataType
   use elm_varctl      , only : iulog, use_cn, spinup_state, spinup_mortality_factor, use_fates
   use elm_varctl      , only : nu_com, use_crop, use_c13
   use elm_varctl      , only : use_lch4, use_betr
-  use elm_varctl      , only : use_prognostic_moss_water
+  use elm_varctl      , only : use_prognostic_moss_water, use_moss_understory
   use SharedParamsMod , only : moss_initial_carbon, moss_carbon_fraction_dry_mass, &
        moss_water_initial_content
   use histFileMod     , only : hist_addfld1d, hist_addfld2d, hist_addfld_decomp, no_snow_normal
   use ncdio_pio       , only : file_desc_t, ncd_io, ncd_double, ncd_int, ncd_inqvdlen
   use decompMod       , only : bounds_type, get_proc_global
-  use subgridAveMod   , only : p2c, p2c_1d_filter
+  use subgridAveMod   , only : p2c_bgc_1d_filter
   use restUtilMod
   use CNStateType     , only: cnstate_type
   use SpeciesMod              , only : species_from_string
@@ -366,6 +366,7 @@ module VegetationDataType
     real(r8), pointer :: qflx_snow_grnd     (:)   => null() ! snow on ground after interception (mm H2O/s) [+]
     real(r8), pointer :: qflx_sub_snow      (:)   => null() ! sublimation rate from snow pack (mm H2O /s) [+]
     real(r8), pointer :: qflx_evap_soi      (:)   => null() ! soil evaporation (mm H2O/s) (+ = to atm)
+    real(r8), pointer :: qflx_soil_direct    (:)   => null() ! direct soil/snow/pond vapor flux, excluding understory moss
     real(r8), pointer :: qflx_evap_veg      (:)   => null() ! vegetation evaporation (mm H2O/s) (+ = to atm)
     real(r8), pointer :: qflx_evap_can      (:)   => null() ! evaporation from leaves and stems (mm H2O/s) (+ = to atm)
     real(r8), pointer :: qflx_evap_tot      (:)   => null() ! pft_qflx_evap_soi + pft_qflx_evap_veg + qflx_tran_veg
@@ -375,6 +376,8 @@ module VegetationDataType
     real(r8), pointer :: qflx_tran_veg      (:)   => null() ! vegetation transpiration (mm H2O/s) (+ = to atm)
     real(r8), pointer :: qflx_moss_soil     (:)   => null() ! upper-soil to moss water exchange (mm H2O/s)
     real(r8), pointer :: qflx_moss_atm      (:)   => null() ! intercepted rain/dew retained by living moss (mm H2O/s)
+    real(r8), pointer :: qflx_moss_rain     (:)   => null() ! post-host rain retained by understory moss (mm H2O/s)
+    real(r8), pointer :: qflx_moss_evap     (:)   => null() ! vapor exchange from understory moss water (mm H2O/s)
     real(r8), pointer :: qflx_dew_snow      (:)   => null() ! surface dew added to snow pack (mm H2O /s) [+]
     real(r8), pointer :: qflx_dew_grnd      (:)   => null() ! ground surface dew formation (mm H2O /s) [+]
     real(r8), pointer :: qflx_prec_intr     (:)   => null() ! interception of precipitation [mm/s]
@@ -1017,6 +1020,7 @@ module VegetationDataType
     real(r8), pointer :: prev_leafp_to_litter                (:)     ! previous timestep leaf P litterfall flux (gP/m2/s)
     real(r8), pointer :: prev_frootp_to_litter               (:)     ! previous timestep froot P litterfall flux (gP/m2/s)
     real(r8), pointer :: supplement_to_plantp                (:)     ! supplementary P flux for plant
+    real(r8), pointer :: supplement_to_ppool_reserve          (:)     ! portion of supplemental P used to refill plant P reserve (gP/m2/s)
     real(r8), pointer :: gap_ploss_litter                    (:)     ! total ploss from veg to litter pool due to gap mortality
     real(r8), pointer :: fire_ploss_litter                   (:)     ! total ploss from veg to litter pool due to fire
     real(r8), pointer :: hrv_ploss_litter                    (:)     ! total ploss from veg to litter pool due to harvest mortality
@@ -1066,6 +1070,28 @@ module VegetationDataType
   !------------------------------------------------------------------------
 
   contains
+
+  real(r8) function moss_overlay_dry_mass_kg(c, leaf_n_g) result(mass)
+    ! The biological moss patch owns carbon even though water is stored on
+    ! each physical host patch. Look up the overlay in this exact column.
+    integer, intent(in) :: c
+    real(r8), intent(out), optional :: leaf_n_g ! biological moss leaf N (gN/m2)
+    integer :: q
+    logical :: found
+
+    mass = 0._r8
+    if (present(leaf_n_g)) leaf_n_g = 0._r8
+    found = .false.
+    do q = col_pp%pfti(c), col_pp%pftf(c)
+       if (.not. veg_pp%is_moss_bgc_overlay(q)) cycle
+       if (found) call endrun(msg='ERROR: multiple moss biological patches in one column')
+       mass = max(0._r8, veg_cs%totvegc(q)) * &
+            1.e-3_r8 / moss_carbon_fraction_dry_mass
+       if (present(leaf_n_g)) leaf_n_g = max(0._r8, veg_ns%leafn(q))
+       found = .true.
+    end do
+    if (.not. found) call endrun(msg='ERROR: moss understory has no biological patch in its column')
+  end function moss_overlay_dry_mass_kg
 
   !------------------------------------------------------------------------
   ! Subroutines to initialize and clean vegetation energy state data structure
@@ -1979,8 +2005,8 @@ module VegetationDataType
   !------------------------------------------------------------------------
   subroutine InitializePrognosticMossWater(bounds)
     ! Initialize only missing prognostic moss-water states. This is called
-    ! after cold-start or restart carbon states have been finalized, so the
-    ! initial water store can scale with the actual live moss carbon.
+    ! after cold-start or restart carbon states have been finalized. In SP,
+    ! leave the sentinel until prescribed LAI is available at the first step.
     type(bounds_type), intent(in) :: bounds
     integer :: p
 
@@ -1993,15 +2019,22 @@ module VegetationDataType
        if (veg_pp%active(p) .and. &
             nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
           if (veg_ws%h2o_moss_storage(p) < 0._r8) then
-             ! Convert live moss C to dry mass before applying the specified
-             ! water content. With 10 gC m-2, fC=0.5, and 5 gH2O g-1 dry
-             ! mass, this initializes 0.1 kg H2O m-2.
-             veg_ws%h2o_moss_storage(p) = max(0._r8, veg_cs%totvegc(p)) * &
-                  1.e-3_r8 / moss_carbon_fraction_dry_mass * &
-                  moss_water_initial_content
+             if (use_cn) then
+                ! With 10 gC m-2, fC=0.5 and 5 gH2O g-1 dry mass,
+                ! this initializes 0.1 kg H2O m-2.
+                veg_ws%h2o_moss_storage(p) = max(0._r8, veg_cs%totvegc(p)) * &
+                     1.e-3_r8 / moss_carbon_fraction_dry_mass * &
+                     moss_water_initial_content
+             end if
           end if
        else
-          veg_ws%h2o_moss_storage(p) = 0._r8
+          ! The moss understory water store lives on each active vascular
+          ! host patch. Keep its restored value across a restart; only clear
+          ! missing sentinels and patches that cannot carry a host store.
+          if (.not. veg_pp%active(p) .or. &
+               veg_ws%h2o_moss_storage(p) < 0._r8) then
+             veg_ws%h2o_moss_storage(p) = 0._r8
+          end if
        end if
     end do
   end subroutine InitializePrognosticMossWater
@@ -3811,20 +3844,20 @@ module VegetationDataType
     end do ! filtered veg list
 
     ! a few vegetation-to-column summaries
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          totpftc_patch(bounds%begp:bounds%endp) , &
          totpftc_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          totvegc_patch(bounds%begp:bounds%endp) , &
          totvegc_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          totvegc_abg_patch(bounds%begp:bounds%endp), &
          totvegc_abg_col(bounds%begc:bounds%endc))
 
     if (use_crop) then
-       call p2c(bounds, num_soilc, filter_soilc, &
+       call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
             cropseedc_deficit_patch(bounds%begp:bounds%endp), &
             cropseedc_deficit_col(bounds%begc:bounds%endc))
     endif
@@ -4470,20 +4503,20 @@ module VegetationDataType
            this%ntrunc(p)
    end do ! filtered veg loop
 
-   call p2c(bounds, num_soilc, filter_soilc, &
+   call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         plant_n_buffer_patch(bounds%begp:bounds%endp)  , &
         plant_n_buffer_col(bounds%begc:bounds%endc))
 
-   call p2c(bounds, num_soilc, filter_soilc, &
+   call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         totvegn_patch(bounds%begp:bounds%endp) , &
         totvegn_col(bounds%begc:bounds%endc))
 
-   call p2c(bounds, num_soilc, filter_soilc, &
+   call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         totpftn_patch(bounds%begp:bounds%endp) , &
         totpftn_col(bounds%begc:bounds%endc))
 
    if (use_crop) then
-      call p2c(bounds, num_soilc, filter_soilc, &
+      call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
            cropseedn_deficit_patch(bounds%begp:bounds%endp) , &
            cropseedn_deficit_col(bounds%begc:bounds%endc))
    endif
@@ -5220,16 +5253,16 @@ module VegetationDataType
 
    end do
 
-   call p2c(bounds, num_soilc, filter_soilc, &
+   call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         totvegp_patch(bounds%begp:bounds%endp)  , &
         totvegp_col(bounds%begc:bounds%endc) )
 
-   call p2c(bounds, num_soilc, filter_soilc, &
+   call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         totpftp_patch(bounds%begp:bounds%endp) , &
         totpftp_col(bounds%begc:bounds%endc) )
 
    if (use_crop) then
-      call p2c(bounds, num_soilc, filter_soilc, &
+      call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
            cropseedp_deficit_patch(bounds%begp:bounds%endp) , &
            cropseedp_deficit_col(bounds%begc:bounds%endc) )
    endif
@@ -5607,6 +5640,7 @@ module VegetationDataType
     allocate(this%qflx_snow_grnd         (begp:endp))             ; this%qflx_snow_grnd       (:)   = spval
     allocate(this%qflx_sub_snow          (begp:endp))             ; this%qflx_sub_snow        (:)   = 0._r8
     allocate(this%qflx_evap_soi          (begp:endp))             ; this%qflx_evap_soi        (:)   = spval
+    allocate(this%qflx_soil_direct       (begp:endp))             ; this%qflx_soil_direct     (:)   = spval
     allocate(this%qflx_evap_veg          (begp:endp))             ; this%qflx_evap_veg        (:)   = spval
     allocate(this%qflx_evap_can          (begp:endp))             ; this%qflx_evap_can        (:)   = spval
     allocate(this%qflx_evap_tot          (begp:endp))             ; this%qflx_evap_tot        (:)   = spval
@@ -5616,6 +5650,8 @@ module VegetationDataType
     allocate(this%qflx_tran_veg          (begp:endp))             ; this%qflx_tran_veg        (:)   = spval
     allocate(this%qflx_moss_soil         (begp:endp))             ; this%qflx_moss_soil       (:)   = 0._r8
     allocate(this%qflx_moss_atm          (begp:endp))             ; this%qflx_moss_atm        (:)   = 0._r8
+    allocate(this%qflx_moss_rain         (begp:endp))             ; this%qflx_moss_rain       (:)   = 0._r8
+    allocate(this%qflx_moss_evap         (begp:endp))             ; this%qflx_moss_evap       (:)   = 0._r8
     allocate(this%qflx_dew_snow          (begp:endp))             ; this%qflx_dew_snow        (:)   = spval
     allocate(this%qflx_dew_grnd          (begp:endp))             ; this%qflx_dew_grnd        (:)   = spval
     allocate(this%qflx_prec_intr         (begp:endp))             ; this%qflx_prec_intr       (:)   = spval
@@ -5678,10 +5714,17 @@ module VegetationDataType
          avgflag='A', long_name='throughfall', &
          ptr_patch=this%qflx_prec_grnd, c2l_scale_type='urbanf')
 
-    this%qflx_evap_soi(begp:endp) = spval
-    call hist_addfld1d (fname='QSOIL', units='mm/s',  &
-         avgflag='A', long_name= 'Ground evaporation (soil/snow evaporation + soil/snow sublimation - dew)', &
-         ptr_patch=this%qflx_evap_soi, c2l_scale_type='urbanf')
+    this%qflx_soil_direct(begp:endp) = spval
+    if (use_moss_understory) then
+       call hist_addfld1d (fname='QSOIL', units='mm/s', &
+            avgflag='A', long_name='direct ground vapor flux excluding living-moss exchange', &
+            ptr_patch=this%qflx_soil_direct, c2l_scale_type='urbanf')
+    else
+       this%qflx_evap_soi(begp:endp) = spval
+       call hist_addfld1d (fname='QSOIL', units='mm/s', &
+            avgflag='A', long_name='Ground evaporation (soil/snow evaporation + soil/snow sublimation - dew)', &
+            ptr_patch=this%qflx_evap_soi, c2l_scale_type='urbanf')
+    end if
 
     this%qflx_evap_can(begp:endp) = spval
     call hist_addfld1d (fname='QVEGE', units='mm/s',  &
@@ -5702,6 +5745,16 @@ module VegetationDataType
     call hist_addfld1d (fname='QFLX_MOSS_ATM', units='mm H2O/s', &
          avgflag='A', long_name='intercepted rain and dew retained by living moss', &
          ptr_patch=this%qflx_moss_atm, default='inactive')
+
+    this%qflx_moss_rain(begp:endp) = 0._r8
+    call hist_addfld1d (fname='QFLX_MOSS_RAIN', units='mm H2O/s', &
+         avgflag='A', long_name='post-host rain retained by understory moss', &
+         ptr_patch=this%qflx_moss_rain, default='inactive')
+
+    this%qflx_moss_evap(begp:endp) = 0._r8
+    call hist_addfld1d (fname='QFLX_MOSS_EVAP', units='mm H2O/s', &
+         avgflag='A', long_name='vapor exchange from understory moss water', &
+         ptr_patch=this%qflx_moss_evap, default='inactive')
 
     this%qflx_snwcp_liq(begp:endp) = spval
     call hist_addfld1d (fname='QSNWCPLIQ', units='mm H2O/s', &
@@ -5773,6 +5826,8 @@ module VegetationDataType
     this%qflx_dew_snow (begp:endp) = 0.0_r8
     this%qflx_moss_soil(begp:endp) = 0.0_r8
     this%qflx_moss_atm (begp:endp) = 0.0_r8
+    this%qflx_moss_rain(begp:endp) = 0.0_r8
+    this%qflx_moss_evap(begp:endp) = 0.0_r8
 
     do p = begp, endp
        l = veg_pp%landunit(p)
@@ -8674,35 +8729,35 @@ module VegetationDataType
     end do  ! end of patches loop
 
     ! use p2c routine to get selected column-average patch-level fluxes and states
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
             gpp_patch(bounds%begp:bounds%endp), &
             gpp_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
             ar_patch(bounds%begp:bounds%endp), &
             ar_col  (bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
             npp_patch(bounds%begp:bounds%endp), &
             npp_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
             vegfire_patch(bounds%begp:bounds%endp), &
             vegfire_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          wood_harvestc_patch(bounds%begp:bounds%endp), &
          wood_harvestc_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          fire_closs_patch(bounds%begp:bounds%endp), &
          fire_closs_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          litfall_patch(bounds%begp:bounds%endp), &
          litfall_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          hrv_xsmrpool_to_atm_patch(bounds%begp:bounds%endp), &
          hrv_xsmrpool_to_atm_col(bounds%begc:bounds%endc))
 
@@ -8749,7 +8804,7 @@ module VegetationDataType
       this%cpool_livecroot_storage_gr(p) + &
       this%cpool_deadcroot_storage_gr(p)
     enddo
-    call p2c_1d_filter(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
             rr_patch(bounds%begp:bounds%endp), &
             rr_col(bounds%begc:bounds%endc))
   end associate
@@ -9463,6 +9518,10 @@ module VegetationDataType
          avgflag='A', long_name='deployment of soil mineral N uptake', &
          ptr_patch=this%sminn_to_npool)
 
+    call hist_addfld1d (fname='SUPPLEMENT_TO_PLANTN', units='gN/m^2/s', &
+         avgflag='A', long_name='externally supplied nitrogen for unlimited plant allocation', &
+         ptr_patch=this%supplement_to_plantn, default='inactive')
+
     this%ndep_to_npool(begp:endp) = spval
     call hist_addfld1d (fname='NDEP_TO_NPOOL', units='gN/m^2/s', &
          avgflag='A', long_name='atmospheric N deposition intercepted by vegetation', &
@@ -10098,11 +10157,11 @@ module VegetationDataType
 
     end do
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          fire_nloss_patch(bounds%begp:bounds%endp)    , &
          fire_nloss_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          wood_harvestn_patch(bounds%begp:bounds%endp) , &
          wood_harvestn_col(bounds%begc:bounds%endc))
 
@@ -10288,6 +10347,7 @@ module VegetationDataType
     allocate(this%prev_leafp_to_litter                (begp:endp)) ; this%prev_leafp_to_litter                (:) = spval
     allocate(this%prev_frootp_to_litter               (begp:endp)) ; this%prev_frootp_to_litter               (:) = spval
     allocate(this%supplement_to_plantp                (begp:endp)) ; this%supplement_to_plantp                (:) = 0.d0
+    allocate(this%supplement_to_ppool_reserve          (begp:endp)) ; this%supplement_to_ppool_reserve          (:) = 0.d0
     allocate(this%gap_ploss_litter                    (begp:endp)) ; this%gap_ploss_litter                    (:) = spval
     allocate(this%fire_ploss_litter                   (begp:endp)) ; this%fire_ploss_litter                   (:) = spval
     allocate(this%hrv_ploss_litter                    (begp:endp)) ; this%hrv_ploss_litter                    (:) = spval
@@ -10566,6 +10626,14 @@ module VegetationDataType
     call hist_addfld1d (fname='SMINP_TO_PPOOL', units='gP/m^2/s', &
          avgflag='A', long_name='deployment of soil mineral P uptake', &
          ptr_patch=this%sminp_to_ppool)
+
+    call hist_addfld1d (fname='SUPPLEMENT_TO_PLANTP', units='gP/m^2/s', &
+         avgflag='A', long_name='external phosphorus for unlimited allocation and reserve refill', &
+         ptr_patch=this%supplement_to_plantp, default='inactive')
+
+    call hist_addfld1d (fname='SUPPLEMENT_TO_PPOOL_RESERVE', units='gP/m^2/s', &
+         avgflag='A', long_name='portion of external phosphorus supplied to refill plant P reserve', &
+         ptr_patch=this%supplement_to_ppool_reserve, default='inactive')
 
     this%ppool_to_leafp(begp:endp) = spval
     call hist_addfld1d (fname='PPOOL_TO_LEAFP', units='gP/m^2/s', &
@@ -10967,6 +11035,7 @@ module VegetationDataType
        this%frootp_to_litter(i)                    = value_patch
        this%retransp_to_ppool(i)                   = value_patch
        this%sminp_to_ppool(i)                      = value_patch
+       this%supplement_to_ppool_reserve(i)          = value_patch
        this%ppool_to_leafp(i)                      = value_patch
        this%ppool_to_leafp_storage(i)              = value_patch
        this%ppool_to_frootp(i)                     = value_patch
@@ -11169,11 +11238,11 @@ module VegetationDataType
 
     end do
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          fire_ploss_patch(bounds%begp:bounds%endp)     , &
          fire_ploss_col(bounds%begc:bounds%endc) )
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          wood_harvestp_patch(bounds%begp:bounds%endp) , &
          wood_harvestp_col(bounds%begc:bounds%endc))
 

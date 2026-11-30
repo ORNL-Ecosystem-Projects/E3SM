@@ -59,7 +59,7 @@ contains
     use atm2lndType      , only : atm2lnd_type
     use ocn2lndType      , only : ocn2lnd_type
     use elm_varpar       , only : nlevgrnd, nlevurb, nlevsoi
-    use SoilHydrologyMod , only : ELMVICMap, Drainage
+    use SoilHydrologyMod , only : ELMVICMap, Drainage, DiagnosePeatPerchedWaterTable
     use elm_varctl       , only : use_vsfm, use_IM2_hillslope_hydrology, use_humhol
     use subgridAveMod    , only : p2c
     !
@@ -365,6 +365,9 @@ contains
       end do
 
     end associate
+
+    call DiagnosePeatPerchedWaterTable(num_hydrologyc, filter_hydrologyc, &
+         soilhydrology_vars, soilstate_vars)
 
   end subroutine HydrologyDrainage
 

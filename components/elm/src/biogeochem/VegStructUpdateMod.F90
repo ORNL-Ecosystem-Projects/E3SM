@@ -7,14 +7,16 @@ module VegStructUpdateMod
   use shr_kind_mod         , only: r8 => shr_kind_r8
   use shr_sys_mod          , only : shr_sys_flush
   use shr_const_mod        , only : SHR_CONST_PI
-  use elm_varctl           , only : iulog, use_humhol
+  use elm_varctl           , only : iulog, use_humhol, use_moss_understory
   use VegetationPropertiesType     , only : veg_vp
   use FrictionVelocityType , only : frictionvel_type
   use CNStateType          , only : cnstate_type
   use CropType             , only : crop_type
   use CanopyStateType      , only : canopystate_type
   use ColumnDataType       , only : col_ws
+  use SharedParamsMod      , only : moss_understory_height
   use VegetationType       , only : veg_pp
+  use ColumnType           , only : col_pp
   use VegetationDataType   , only : veg_cs
   !
   implicit none
@@ -22,7 +24,7 @@ module VegStructUpdateMod
   private
   !
   ! !PUBLIC MEMBER FUNCTIONS:
-  public :: VegStructUpdate
+  public :: VegStructUpdate, SyncMossUnderstoryLai
   !-----------------------------------------------------------------------
 
 contains
@@ -247,10 +249,12 @@ contains
             fb = (ol / max(1.e-06_r8, bendresist(ivt(p))*(htop(p)-hbot(p))**vegshape(ivt(p))))
          else
             if (use_humhol .and. nint(veg_vp%nonvascular(ivt(p))) == 1) then
-               ! Moss has a 0.1 m photosynthetically active layer and can be
-               ! buried by either snow or ponded surface water.
-               fb_snow = 1._r8 - max(min(snow_depth(c), 0.1_r8), 0._r8)/0.1_r8
-               fb_water = 1._r8 - max(min(h2osfc(c)/1000._r8, 0.1_r8), 0._r8)/0.1_r8
+               ! The explicit moss PFT uses the same carpet height as the
+               ! SP understory exposure calculation, avoiding two thresholds.
+               fb_snow = 1._r8 - max(min(snow_depth(c), moss_understory_height), &
+                    0._r8)/moss_understory_height
+               fb_water = 1._r8 - max(min(h2osfc(c)/1000._r8, moss_understory_height), &
+                    0._r8)/moss_understory_height
                fb = 1._r8 - min(fb_snow, fb_water)
             else
                fb = max(min(snow_depth(c),0.2_r8),0._r8)/0.2_r8
@@ -269,8 +273,31 @@ contains
 
       end do
 
+      call SyncMossUnderstoryLai(filter_soilp(1:num_soilp), canopystate_vars)
+
     end associate
 
  end subroutine VegStructUpdate
+
+  ! Reconstruct the host-patch understory LAI from the biological moss patch.
+  ! The host value is derived state and is not written to the restart file.
+  subroutine SyncMossUnderstoryLai(soilp, canopystate_vars)
+    integer, intent(in) :: soilp(:)
+    type(canopystate_type), intent(inout) :: canopystate_vars
+    integer :: fp, p, c, q
+
+    if (.not. use_moss_understory) return
+    do fp = 1, size(soilp)
+       p = soilp(fp)
+       if (.not. veg_pp%is_moss_bgc_overlay(p)) cycle
+       c = veg_pp%column(p)
+       do q = col_pp%pfti(c), col_pp%pftf(c)
+          if (veg_pp%active(q)) then
+             canopystate_vars%moss_understory_lai_patch(q) = &
+                  canopystate_vars%tlai_patch(p)
+          end if
+       end do
+    end do
+  end subroutine SyncMossUnderstoryLai
 
 end module VegStructUpdateMod

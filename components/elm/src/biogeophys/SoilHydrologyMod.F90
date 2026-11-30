@@ -7,8 +7,11 @@ module SoilHydrologyMod
   use shr_kind_mod      , only : r8 => shr_kind_r8
   use shr_log_mod       , only : errMsg => shr_log_errMsg
   use decompMod         , only : bounds_type
-  use elm_varctl        , only : iulog, use_vichydro, use_humhol, use_fen_bog_drainage
-  use SharedParamsMod   , only : soil_ice_impedance_exponent
+  use elm_varctl        , only : iulog, use_vichydro, use_humhol, use_fen_bog_drainage, &
+       use_lowest_topounit_ksat_drainage, &
+       use_peatland_layered_lateral_flow
+  use SharedParamsMod   , only : soil_ice_impedance_exponent, peat_lateral_ice_impedance_exponent, &
+       peat_drainage_decay_depth, peat_bog_deep_seepage_rate
   use elm_varctl        , only : use_lnd_rof_two_way, lnd_rof_coupling_nstep
   use elm_varctl        , only : use_modified_infil, use_ocn_lnd_one_way
   use elm_varcon        , only : denh2o, denice, rpi, spval
@@ -37,6 +40,7 @@ module SoilHydrologyMod
   public :: WaterTable           ! Calculate water table before imposing drainage
   public :: Drainage             ! Calculate subsurface drainage
   public :: DrainageVSFM         ! Calculate subsurface drainage for VSFM
+  public :: DiagnosePeatPerchedWaterTable ! Read-only liquid table diagnostic for frozen peat
   public :: ELMVICMap
   !-----------------------------------------------------------------------
 
@@ -214,6 +218,13 @@ contains
             if (use_humhol .and. top_pp%peat_depth(t) > 0._r8) then
                fsat(c) = exp(-3._r8*zwt(c)/humhol_ht_eff)
             end if
+         endif
+         ! A resolved fen or bog topounit has no unresolved horizontal
+         ! topography. Use only a narrow top-layer transition in effective
+         ! saturation to smooth infiltration as the water table reaches the
+         ! surface; surface ponding is represented separately by H2OSFC.
+         if (use_humhol .and. top_pp%peat_depth(t) > 0._r8) then
+            fsat(c) = max(0._r8,min(1._r8,1._r8-zwt(c)/col_pp%zi(c,1)))
          endif
          if (origflag == 1) then
             if (use_vichydro) then
@@ -734,6 +745,13 @@ contains
 
              if(h2osfcflag==0) then
                 qflx_h2osfc_drain(c)= max(0._r8,h2osfc(c)/dtime) !ensure no h2osfc
+             else if (use_humhol .and. top_pp%peat_depth(t) > 0._r8 .and. &
+                  col_pp%micro_sigma(c) <= 1.e-6_r8) then
+                ! Limit infiltration by actual liquid pore space so the
+                ! vertical solver cannot repeatedly return the same pond water.
+                h2osoi_left_vol1 = max(0._r8, &
+                     eff_porosity(c,1)*dz(c,1)*denh2o-h2osoi_liq(c,1))
+                qflx_h2osfc_drain(c) = min(qflx_h2osfc_drain(c),h2osoi_left_vol1/dtime)
              endif
 
              !7. remove drainage from h2osfc and add to qflx_infl
@@ -831,7 +849,7 @@ contains
        ! Diagnose a conservative lateral aquifer exchange between linked
        ! natural-vegetation topounits. WaterTable applies the requested flux
        ! to the stores and replaces it with the amount actually realized.
-       if (use_humhol) then
+       if (use_humhol .and. .not. use_peatland_layered_lateral_flow) then
           natveg_col_top(:) = 0
           ka_top(:) = 0._r8
           head_depth_top(:) = 0._r8
@@ -875,7 +893,7 @@ contains
                    s_node = h2osoi_liq(c,j)/(dz(c,j)*denh2o*watsat(c,j))
                    s_node = min(1._r8, max(0.01_r8, s_node))
                    s1 = min(1._r8, 0.5_r8*(1._r8+s_node))
-                   imped = 10._r8**(-soil_ice_impedance_exponent*icefrac(c,j))
+                   imped = 10._r8**(-peat_lateral_ice_impedance_exponent*icefrac(c,j))
                    ka_col(c) = ka_col(c) + imped*hksat(c,j)*s1**(2._r8*bsw(c,j)+3._r8) * &
                         dzmm(c,j)/unfrozen_dzmm
                 enddo
@@ -888,7 +906,7 @@ contains
                    s_node = h2osoi_liq(c,j)/(dz(c,j)*denh2o*watsat(c,j))
                    s_node = min(1._r8, max(0.01_r8, s_node))
                    s1 = min(1._r8, 0.5_r8*(1._r8+s_node))
-                   imped = 10._r8**(-soil_ice_impedance_exponent*icefrac(c,j))
+                   imped = 10._r8**(-peat_lateral_ice_impedance_exponent*icefrac(c,j))
                    ka_col(c) = imped*hksat(c,j)*s1**(2._r8*bsw(c,j)+3._r8)
                 endif
                 sy_top(t) = watsat(c,j) * &
@@ -941,6 +959,8 @@ contains
              t = col_pp%topounit(c)
              if (natveg_col_top(t) == c) qflx_lat_aqu(c) = qflx_lat_top(t)
           enddo
+       else if (use_humhol) then
+          qflx_lat_aqu(:) = 0._r8
        endif
 
     end associate
@@ -1189,7 +1209,7 @@ contains
        ! layer diagnostic is a timestep-integrated amount; the column flux is
        ! replaced by the realized storage change so the budget uses the same
        ! quantity as the state update.
-       if (use_humhol) then
+       if (use_humhol .and. .not. use_peatland_layered_lateral_flow) then
           do fc = 1, num_hydrologyc
              c = filter_hydrologyc(fc)
              nlevbed = nlev2bed(c)
@@ -1296,6 +1316,20 @@ contains
 
              jwt(c) = nlevbed
              do j = 1,nlevbed
+                if (zwt(c) <= zi(c,j)) then
+                   jwt(c) = j-1
+                   exit
+                endif
+             enddo
+          enddo
+       else if (use_humhol) then
+          call LayeredTopounitExchange(bounds, num_hydrologyc, filter_hydrologyc, &
+               soilhydrology_vars, soilstate_vars, dtime)
+          do fc = 1, num_hydrologyc
+             c = filter_hydrologyc(fc)
+             nlevbed = nlev2bed(c)
+             jwt(c) = nlevbed
+             do j = 1, nlevbed
                 if (zwt(c) <= zi(c,j)) then
                    jwt(c) = j-1
                    exit
@@ -1420,6 +1454,243 @@ contains
 
    end subroutine WaterTable
 
+  ! Explicit, conservative lateral Darcy exchange between matching soil
+  ! layers. This is operator-split after the vertical Richards solve. The
+  ! existing topounit water-table exchange is selected instead by default.
+  subroutine LayeredTopounitExchange(bounds, num_hydrologyc, filter_hydrologyc, &
+       soilhydrology_vars, soilstate_vars, dtime)
+    !$acc routine seq
+    use elm_varcon, only : watmin
+    use elm_varpar, only : nlevgrnd
+    use landunit_varcon, only : istsoil
+    type(bounds_type), intent(in) :: bounds
+    integer, intent(in) :: num_hydrologyc, filter_hydrologyc(:)
+    type(soilhydrology_type), intent(inout) :: soilhydrology_vars
+    type(soilstate_type), intent(in) :: soilstate_vars
+    real(r8), intent(in) :: dtime
+    integer :: natveg_col_top(bounds%begt:bounds%endt)
+    integer :: fc, c, c_ref, g, t, t_ref, topi, topf, j, nlevbed
+    integer :: donor, receiver, pond_col, flank_col, pond_top, flank_top, k
+    real(r8) :: s_c, s_ref, psi_c, psi_ref, head_c, head_ref
+    real(r8) :: k_c, k_ref, k_pair, q_pair, pair_amount, face_ratio
+    real(r8) :: scale_c, scale_ref, donor_scale, receiver_scale
+    real(r8) :: donor_avail, receiver_capacity, delta_c, delta_ref
+    real(r8) :: sy, zwt_old(bounds%begc:bounds%endc)
+    real(r8) :: saturated_delta(bounds%begc:bounds%endc)
+    real(r8) :: pond_stage, pond_fraction, sigma, stage_lo, stage_hi, stage_mid
+    real(r8) :: storage_mid, layer_top, layer_bottom, wet_height, flank_head
+    real(r8) :: pond_demand, pond_scale, flank_scale, pond_factor
+    real(r8) :: pond_amount(1:nlevgrnd)
+    real(r8), parameter :: explicit_storage_fraction = 0.25_r8
+
+    natveg_col_top(:) = 0
+    saturated_delta(:) = 0._r8
+    zwt_old(:) = 0._r8
+    do fc = 1, num_hydrologyc
+       c = filter_hydrologyc(fc)
+       col_wf%qflx_lat_aqu(c) = 0._r8
+       col_wf%qflx_lat_aqu_layer(c,:) = 0._r8
+       zwt_old(c) = soilhydrology_vars%zwt_col(c)
+       t = col_pp%topounit(c)
+       if (lun_pp%itype(col_pp%landunit(c)) /= istsoil) cycle
+       if (natveg_col_top(t) /= 0 .and. natveg_col_top(t) /= c) then
+          call endrun(msg='Layered topounit flow requires one soil column per topounit'// &
+               errMsg(__FILE__, __LINE__))
+       endif
+       natveg_col_top(t) = c
+    enddo
+
+    do g = bounds%begg, bounds%endg
+       if (grc_pp%ntopounits(g) <= 1) cycle
+       topi = grc_pp%topi(g)
+       topf = grc_pp%topf(g)
+       do t = topi, topf
+          t_ref = top_pp%regional_target_ti(t)
+          if (t_ref < topi .or. t_ref > topf .or. t_ref == t) cycle
+          c = natveg_col_top(t)
+          c_ref = natveg_col_top(t_ref)
+          if (c == 0 .or. c_ref == 0) cycle
+          if (top_pp%lateral_dist(t) <= 0._r8) cycle
+          if (top_pp%wtgcell(t) <= 0._r8 .or. top_pp%wtgcell(t_ref) <= 0._r8) cycle
+
+          ! The deep lumped aquifer is deliberately excluded from this option.
+          if (zwt_old(c) >= col_pp%zi(c,col_pp%nlevbed(c))) cycle
+          if (zwt_old(c_ref) >= col_pp%zi(c_ref,col_pp%nlevbed(c_ref))) cycle
+          nlevbed = min(col_pp%nlevbed(c), col_pp%nlevbed(c_ref))
+          scale_c = sqrt(top_pp%wtgcell(t_ref)/top_pp%wtgcell(t))
+          scale_ref = sqrt(top_pp%wtgcell(t)/top_pp%wtgcell(t_ref))
+
+          ! Ponded water on the lower connected topounit can enter the exposed
+          ! soil flank of the higher one. The existing surface-runoff operator has
+          ! already acted; only water still held in H2OSFC is available here.
+          ! Keep this flux separate from QFLX_LAT_AQU_LAYER: that field drives
+          ! microbial solute exchange and has a soil-layer donor assumption.
+             if (top_pp%elevation(t) < top_pp%elevation(t_ref)) then
+                pond_col = c
+                flank_col = c_ref
+                pond_top = t
+                flank_top = t_ref
+                pond_scale = scale_c
+                flank_scale = scale_ref
+             else if (top_pp%elevation(t_ref) < top_pp%elevation(t)) then
+                pond_col = c_ref
+                flank_col = c
+                pond_top = t_ref
+                flank_top = t
+                pond_scale = scale_ref
+                flank_scale = scale_c
+             else
+                pond_col = 0
+             endif
+             if (pond_col /= 0 .and. col_ws%h2osfc(pond_col) > 0._r8) then
+                ! Invert the Gaussian microtopography storage relation used by
+                ! CanopyHydrologyMod. Stage is relative to mean ground level.
+                sigma = 1000._r8*max(0._r8,col_pp%micro_sigma(pond_col))
+                if (sigma > 0._r8) then
+                   stage_lo = -10._r8*sigma
+                   stage_hi = col_ws%h2osfc(pond_col) + 10._r8*sigma
+                   do k = 1, 50
+                      stage_mid = 0.5_r8*(stage_lo+stage_hi)
+                      pond_fraction = 0.5_r8*(1._r8+erf(stage_mid/(sigma*sqrt(2._r8))))
+                      storage_mid = stage_mid*pond_fraction + sigma/sqrt(2._r8*acos(-1._r8))* &
+                           exp(-0.5_r8*(stage_mid/sigma)**2)
+                      if (storage_mid < col_ws%h2osfc(pond_col)) then
+                         stage_lo = stage_mid
+                      else
+                         stage_hi = stage_mid
+                      endif
+                   enddo
+                   pond_stage = top_pp%elevation(pond_top) + 0.0005_r8*(stage_lo+stage_hi)
+                   pond_fraction = 0.5_r8*(1._r8+erf(0.5_r8*(stage_lo+stage_hi)/(sigma*sqrt(2._r8))))
+                else
+                   pond_stage = top_pp%elevation(pond_top) + col_ws%h2osfc(pond_col)/1000._r8
+                   pond_fraction = 1._r8
+                endif
+
+                pond_amount(:) = 0._r8
+                pond_demand = 0._r8
+                do j = 1, col_pp%nlevbed(flank_col)
+                   layer_top = top_pp%elevation(flank_top)-col_pp%zi(flank_col,j-1)
+                   layer_bottom = top_pp%elevation(flank_top)-col_pp%zi(flank_col,j)
+                   wet_height = max(0._r8,min(pond_stage,layer_top)-layer_bottom)
+                   if (wet_height <= 0._r8) cycle
+                   s_c = min(1._r8,max(0.01_r8,col_ws%h2osoi_liq(flank_col,j)/ &
+                        (col_pp%dz(flank_col,j)*denh2o*soilstate_vars%watsat_col(flank_col,j))))
+                   psi_c = -soilstate_vars%sucsat_col(flank_col,j)* &
+                        s_c**(-soilstate_vars%bsw_col(flank_col,j))
+                   if (col_pp%z(flank_col,j) >= zwt_old(flank_col)) &
+                        psi_c = 1000._r8*(col_pp%z(flank_col,j)-zwt_old(flank_col))
+                   flank_head = top_pp%elevation(flank_top)-col_pp%z(flank_col,j)+psi_c/1000._r8
+                   k_c = soilstate_vars%hksat_col(flank_col,j)* &
+                        s_c**(2._r8*soilstate_vars%bsw_col(flank_col,j)+3._r8)* &
+                        10._r8**(-peat_lateral_ice_impedance_exponent*soilhydrology_vars%icefrac_col(flank_col,j))
+                   receiver_capacity = max(0._r8, &
+                        soilstate_vars%eff_porosity_col(flank_col,j)*col_pp%dz(flank_col,j)*denh2o - &
+                        col_ws%h2osoi_liq(flank_col,j))
+                   q_pair = k_c*max(0._r8,pond_stage-flank_head)/top_pp%lateral_dist(t)* &
+                        (wet_height/top_pp%lateral_dist(t))*pond_fraction
+                   pond_amount(j) = min(q_pair*dtime, &
+                        explicit_storage_fraction*receiver_capacity/flank_scale)
+                   pond_demand = pond_demand + pond_amount(j)
+                enddo
+                if (pond_demand > 0._r8) then
+                   pond_factor = min(1._r8,explicit_storage_fraction* &
+                        col_ws%h2osfc(pond_col)/(pond_scale*pond_demand))
+                   do j = 1, col_pp%nlevbed(flank_col)
+                      pair_amount = pond_factor*pond_amount(j)
+                      if (pair_amount <= 0._r8) cycle
+                      col_ws%h2osfc(pond_col) = col_ws%h2osfc(pond_col)-pair_amount*pond_scale
+                      col_ws%h2osoi_liq(flank_col,j) = col_ws%h2osoi_liq(flank_col,j)+pair_amount*flank_scale
+                      col_wf%qflx_surf_input(pond_col) = col_wf%qflx_surf_input(pond_col)- &
+                           pair_amount*pond_scale/dtime
+                      col_wf%qflx_surf_input(flank_col) = col_wf%qflx_surf_input(flank_col)+ &
+                           pair_amount*flank_scale/dtime
+                      if (col_pp%zi(flank_col,j) >= zwt_old(flank_col)) &
+                           saturated_delta(flank_col) = saturated_delta(flank_col)+pair_amount*flank_scale
+                   enddo
+                endif
+             endif
+
+          do j = 1, nlevbed
+             ! Liquid connectivity declines continuously through the existing
+             ! ice-impedance factor; ice-filled pores have no receiving space.
+             s_c = min(1._r8, max(0.01_r8, col_ws%h2osoi_liq(c,j) / &
+                  (col_pp%dz(c,j)*denh2o*soilstate_vars%watsat_col(c,j))))
+             s_ref = min(1._r8, max(0.01_r8, col_ws%h2osoi_liq(c_ref,j) / &
+                  (col_pp%dz(c_ref,j)*denh2o*soilstate_vars%watsat_col(c_ref,j))))
+             psi_c = -soilstate_vars%sucsat_col(c,j)*s_c**(-soilstate_vars%bsw_col(c,j))
+             psi_ref = -soilstate_vars%sucsat_col(c_ref,j)*s_ref**(-soilstate_vars%bsw_col(c_ref,j))
+             if (col_pp%z(c,j) >= zwt_old(c)) psi_c = 1000._r8*(col_pp%z(c,j)-zwt_old(c))
+             if (col_pp%z(c_ref,j) >= zwt_old(c_ref)) &
+                  psi_ref = 1000._r8*(col_pp%z(c_ref,j)-zwt_old(c_ref))
+             head_c = top_pp%elevation(t)-col_pp%z(c,j)+psi_c/1000._r8
+             head_ref = top_pp%elevation(t_ref)-col_pp%z(c_ref,j)+psi_ref/1000._r8
+             k_c = soilstate_vars%hksat_col(c,j)*s_c**(2._r8*soilstate_vars%bsw_col(c,j)+3._r8)* &
+                  10._r8**(-peat_lateral_ice_impedance_exponent*soilhydrology_vars%icefrac_col(c,j))
+             k_ref = soilstate_vars%hksat_col(c_ref,j)* &
+                  s_ref**(2._r8*soilstate_vars%bsw_col(c_ref,j)+3._r8)* &
+                  10._r8**(-peat_lateral_ice_impedance_exponent*soilhydrology_vars%icefrac_col(c_ref,j))
+             if (k_c <= 0._r8 .or. k_ref <= 0._r8) cycle
+             k_pair = 2._r8/(1._r8/k_c+1._r8/k_ref)
+             ! The representative topounit strip has a horizontal width equal
+             ! to the prescribed center distance. Convert Darcy flux through
+             ! this layer's vertical face to mm/s per horizontal ground area.
+             ! This face-geometry assumption needs site-scale validation.
+             face_ratio = min(col_pp%dz(c,j),col_pp%dz(c_ref,j)) / top_pp%lateral_dist(t)
+             q_pair = k_pair*(head_c-head_ref)/top_pp%lateral_dist(t)*face_ratio
+             if (q_pair == 0._r8) cycle
+
+             if (q_pair > 0._r8) then
+                donor = c
+                receiver = c_ref
+                donor_scale = scale_c
+                receiver_scale = scale_ref
+             else
+                donor = c_ref
+                receiver = c
+                donor_scale = scale_ref
+                receiver_scale = scale_c
+             endif
+             donor_avail = max(0._r8,col_ws%h2osoi_liq(donor,j)-watmin)
+             receiver_capacity = max(0._r8, &
+                  soilstate_vars%eff_porosity_col(receiver,j)*col_pp%dz(receiver,j)*denh2o - &
+                  col_ws%h2osoi_liq(receiver,j))
+             pair_amount = min(abs(q_pair)*dtime, &
+                  explicit_storage_fraction*donor_avail/donor_scale, &
+                  explicit_storage_fraction*receiver_capacity/receiver_scale)
+             if (pair_amount <= 0._r8) cycle
+             delta_c = -sign(pair_amount,q_pair)*scale_c
+             delta_ref = sign(pair_amount,q_pair)*scale_ref
+             col_ws%h2osoi_liq(c,j) = col_ws%h2osoi_liq(c,j) + delta_c
+             col_ws%h2osoi_liq(c_ref,j) = col_ws%h2osoi_liq(c_ref,j) + delta_ref
+             col_wf%qflx_lat_aqu_layer(c,j) = col_wf%qflx_lat_aqu_layer(c,j) + delta_c
+             col_wf%qflx_lat_aqu_layer(c_ref,j) = col_wf%qflx_lat_aqu_layer(c_ref,j) + delta_ref
+             if (col_pp%zi(c,j) >= zwt_old(c)) saturated_delta(c) = saturated_delta(c) + delta_c
+             if (col_pp%zi(c_ref,j) >= zwt_old(c_ref)) &
+                  saturated_delta(c_ref) = saturated_delta(c_ref) + delta_ref
+          enddo
+       enddo
+    enddo
+
+    do fc = 1, num_hydrologyc
+       c = filter_hydrologyc(fc)
+       col_wf%qflx_lat_aqu(c) = sum(col_wf%qflx_lat_aqu_layer(c,:))/dtime
+       if (saturated_delta(c) == 0._r8) cycle
+       nlevbed = col_pp%nlevbed(c)
+       j = nlevbed
+       do while (j > 1)
+          if (zwt_old(c) > col_pp%zi(c,j-1)) exit
+          j = j-1
+       enddo
+       sy = soilstate_vars%eff_porosity_col(c,j) * &
+            (1._r8-(1._r8+1000._r8*zwt_old(c)/soilstate_vars%sucsat_col(c,j))** &
+            (-1._r8/soilstate_vars%bsw_col(c,j)))
+       sy = max(0.02_r8,sy)
+       soilhydrology_vars%zwt_col(c) = max(0._r8, min(col_pp%zi(c,nlevbed), &
+            zwt_old(c)-saturated_delta(c)/(1000._r8*sy)))
+    enddo
+  end subroutine LayeredTopounitExchange
+
    !-----------------------------------------------------------------------
    subroutine Drainage(bounds, num_hydrologyc, filter_hydrologyc, num_urbanc, filter_urbanc,  &
         soilhydrology_vars, soilstate_vars, ocn2lnd_vars, dtime)
@@ -1434,7 +1705,7 @@ contains
      use column_varcon    , only : icol_roof, icol_road_imperv, icol_road_perv
      use elm_varctl       , only : use_vsfm, use_var_soil_thick, use_firn_percolation_and_compaction
      use SoilWaterMovementMod, only : zengdecker_2009_with_var_soil_thick
-     use pftvarcon        , only : rsub_top_globalmax
+     use pftvarcon        , only : rsub_top_globalmax, rsub_top_globalmax_peat
      use LandunitType     , only : lun_pp
      use landunit_varcon  , only : istice_mec, istice
      use domainMod        , only : ldomain
@@ -1454,7 +1725,7 @@ contains
      !
      ! !LOCAL VARIABLES:
      !character(len=32) :: subname = 'Drainage'           ! subroutine name
-     integer  :: c,g,l,j,fc,i,t,tpeer,topi,topf          ! indices
+     integer  :: c,g,l,j,fc,i,t,tpeer,topi,topf,tlowest  ! indices
      integer  :: nlevbed                                 ! # layers to bedrock
      real(r8) :: xs(bounds%begc:bounds%endc)             ! water needed to bring soil moisture to watmin (mm)
      real(r8) :: dzmm(bounds%begc:bounds%endc,1:nlevgrnd) ! layer thickness (mm)
@@ -1485,6 +1756,7 @@ contains
      real(r8) :: rsub_top_outlet_depth                   ! outlet depth below shared hollow surface (m)
      real(r8) :: rsub_top_factor                         ! normalized water-table drainage response (-)
      real(r8) :: rsub_top_factor_denom                   ! normalization at the drainage outlet (-)
+     real(r8) :: lowest_peat_elevation                   ! lowest active peat topounit surface (m)
      real(r8) :: h2osoi_vol
      real(r8) :: imped
      real(r8) :: rsub_top_tot
@@ -1514,6 +1786,7 @@ contains
      integer  :: jtran                    ! from jth layer to count for transmissivity
      real(r8) :: dz_jtran                 
      logical  :: use_bog_drainage                       ! apply perched-bog regional drainage geometry
+     logical  :: use_lowest_peat_outlet                 ! this topounit has the external peat outlet
      logical  :: disable_peat_perched                   ! suppress standard perched-table physics in peat columns
      real(r8), parameter :: aquifer_water_tol = 1.e-8_r8 ! tolerance for aquifer baseline overflow (mm)
      !-----------------------------------------------------------------------
@@ -1841,7 +2114,9 @@ contains
                    rsub_top_max = dsmax_tmp(c)
                 else
                    imped=10._r8**(-soil_ice_impedance_exponent*(icefracsum/dzsum))
-                   rsub_top_max = min(10._r8 * sin((rpi/180.) * col_pp%topo_slope(c)), rsub_top_globalmax)
+                   rsub_top_max = min(10._r8 * sin((rpi/180.) * col_pp%topo_slope(c)), &
+                        merge(rsub_top_globalmax_peat, rsub_top_globalmax, &
+                        use_humhol .and. top_pp%peat_depth(col_pp%topounit(c)) > 0._r8))
                 end if
              endif
 
@@ -1856,6 +2131,22 @@ contains
              t = col_pp%topounit(c)
              use_bog_drainage = use_humhol .and. top_pp%peat_depth(t) > 0._r8 .and. &
                   (top_pp%is_bog(t) .or. use_fen_bog_drainage)
+             use_lowest_peat_outlet = .false.
+             if (use_lowest_topounit_ksat_drainage .and. use_bog_drainage) then
+                tlowest = t
+                lowest_peat_elevation = huge(1._r8)
+                do tpeer = grc_pp%topi(g), grc_pp%topf(g)
+                   if (top_pp%active(tpeer) .and. top_pp%peat_depth(tpeer) > 0._r8) then
+                      if (top_pp%elevation(tpeer) < lowest_peat_elevation) then
+                         lowest_peat_elevation = top_pp%elevation(tpeer)
+                         tlowest = tpeer
+                      end if
+                   end if
+                end do
+                use_lowest_peat_outlet = (t == tlowest)
+             end if
+             if (use_bog_drainage .and. peat_drainage_decay_depth > 0._r8) &
+                  fff(c) = 1._r8 / peat_drainage_decay_depth
              rsub_top_zwt = zwt(c)
              rsub_top_outlet_depth = 0._r8
              if (use_bog_drainage .and. grc_pp%ntopounits(g) > 1) then
@@ -1880,8 +2171,18 @@ contains
                 end if
                 rsub_top_zwt = max(0._r8, zwt(c) + rsub_top_ref_elev - top_pp%elevation(t))
              end if
+             if (use_lowest_topounit_ksat_drainage .and. use_bog_drainage) then
+                ! The prescribed outlet is below the lowest bog surface; convert
+                ! that elevation to a depth below the actual outlet topounit.
+                rsub_top_outlet_depth = top_pp%drainage_outlet_depth(t)
+                if (grc_pp%ntopounits(g) > 1) then
+                   rsub_top_outlet_depth = max(0._r8, rsub_top_outlet_depth + &
+                        top_pp%elevation(t) - rsub_top_ref_elev)
+                end if
+             end if
 
-             if (use_fen_bog_drainage .and. rsub_top_outlet_depth > 0._r8) then
+             if (use_fen_bog_drainage .and. .not. use_lowest_topounit_ksat_drainage .and. &
+                  rsub_top_outlet_depth > 0._r8) then
                 rsub_top_factor_denom = 1._r8 - exp(-fff(c) * rsub_top_outlet_depth)
                 rsub_top_factor = (exp(-fff(c) * rsub_top_zwt) - &
                      exp(-fff(c) * rsub_top_outlet_depth)) / rsub_top_factor_denom
@@ -1906,7 +2207,15 @@ contains
                 if (jwt(c) == nlevbed .and. zengdecker_2009_with_var_soil_thick) then
                    rsub_top(c)    = 0._r8
                 else
-                   if (use_fen_bog_drainage .and. rsub_top_outlet_depth > 0._r8) then
+                   if (use_lowest_topounit_ksat_drainage .and. use_bog_drainage) then
+                      rsub_top(c) = 0._r8
+                      if (use_lowest_peat_outlet .and. zwt(c) < rsub_top_outlet_depth) then
+                         j = max(1, min(jwt(c)+1, nlevbed))
+                         rsub_top_factor = min(1._r8, max(0._r8, hksat(c,j)) / &
+                              max(hksat(c,1), tiny(1._r8)))
+                         rsub_top(c) = imped * rsub_top_globalmax_peat * rsub_top_factor
+                      end if
+                   else if (use_fen_bog_drainage .and. rsub_top_outlet_depth > 0._r8) then
                       rsub_top(c) = imped * rsub_top_max * rsub_top_factor
                    else
                       ! Retain the original expression when the optional shared
@@ -1918,6 +2227,15 @@ contains
              end if
 
              if (use_vsfm) rsub_top(c) = 0._r8
+
+             ! Optional deep seepage from saturated bog peat. Add it before the
+             ! existing layer-by-layer withdrawal so the realized flux is
+             ! limited by available liquid water and enters QDRAI consistently.
+             if (peat_bog_deep_seepage_rate > 0._r8 .and. use_humhol .and. &
+                  top_pp%is_bog(t) .and. top_pp%peat_depth(t) > 0._r8 .and. &
+                  jwt(c) < nlevbed .and. .not. use_vsfm) then
+                rsub_top(c) = rsub_top(c) + peat_bog_deep_seepage_rate / secspday
+             end if
 
              ! use analytical expression for aquifer specific yield
              rous = watsat(c,nlevbed) &
@@ -1934,12 +2252,27 @@ contains
                  if (use_bog_drainage .and. grc_pp%ntopounits(g) > 1) then
                     rsub_top_zwt = max(0._r8, zwt(c) + rsub_top_ref_elev - top_pp%elevation(t))
                  end if
-                 if (use_fen_bog_drainage .and. rsub_top_outlet_depth > 0._r8) then
+                 if (use_fen_bog_drainage .and. .not. use_lowest_topounit_ksat_drainage .and. &
+                      rsub_top_outlet_depth > 0._r8) then
                     rsub_top_factor = (exp(-fff(c) * rsub_top_zwt) - &
                          exp(-fff(c) * rsub_top_outlet_depth)) / rsub_top_factor_denom
                     rsub_top_factor = max(0._r8, min(1._r8, rsub_top_factor))
                  end if
-                 if (use_fen_bog_drainage .and. rsub_top_outlet_depth > 0._r8) then
+                 if (use_lowest_topounit_ksat_drainage .and. use_bog_drainage) then
+                    rsub_top(c) = 0._r8
+                    if (use_lowest_peat_outlet .and. zwt(c) < rsub_top_outlet_depth) then
+                       j = nlevbed
+                       do i = 1,nlevbed
+                          if (zwt(c) <= zi(c,i)) then
+                             j = i
+                             exit
+                          end if
+                       end do
+                       rsub_top_factor = min(1._r8, max(0._r8, hksat(c,j)) / &
+                            max(hksat(c,1), tiny(1._r8)))
+                       rsub_top(c) = imped * rsub_top_globalmax_peat * rsub_top_factor
+                    end if
+                 else if (use_fen_bog_drainage .and. rsub_top_outlet_depth > 0._r8) then
                     rsub_top(c) = imped * rsub_top_max * rsub_top_factor
                  else
                     rsub_top(c) = imped * rsub_top_max * exp(-fff(c) * rsub_top_zwt)
@@ -2438,7 +2771,7 @@ contains
      use elm_varcon       , only : pondmx, tfrz, watmin,rpi, secspday, nlvic
      use column_varcon    , only : icol_roof, icol_road_imperv, icol_road_perv
      use elm_varctl       , only : use_vsfm
-     use pftvarcon        , only : rsub_top_globalmax
+     use pftvarcon        , only : rsub_top_globalmax, rsub_top_globalmax_peat
      !
      ! !ARGUMENTS:
      type(bounds_type)        , intent(in)    :: bounds
@@ -2791,7 +3124,9 @@ contains
                    rsub_top_max = dsmax_tmp(c)
                 else
                    imped=10._r8**(-soil_ice_impedance_exponent*(icefracsum/dzsum))
-                   rsub_top_max = min(10._r8 * sin((rpi/180.) * col_pp%topo_slope(c)), rsub_top_globalmax)
+                   rsub_top_max = min(10._r8 * sin((rpi/180.) * col_pp%topo_slope(c)), &
+                        merge(rsub_top_globalmax_peat, rsub_top_globalmax, &
+                        use_humhol .and. top_pp%peat_depth(col_pp%topounit(c)) > 0._r8))
                 end if
              endif
              if (use_vichydro) then
@@ -2842,6 +3177,68 @@ contains
      end associate
 
    end subroutine DrainageVSFM
+
+  ! Diagnose liquid water perched above frozen peat without changing water,
+  ! drainage, saturation, or the legacy ZWT_PERCH state used by CH4Mod.
+  subroutine DiagnosePeatPerchedWaterTable(num_hydrologyc, filter_hydrologyc, &
+       soilhydrology_vars, soilstate_vars)
+    !$acc routine seq
+    use elm_varcon, only : tfrz
+    integer, intent(in) :: num_hydrologyc
+    integer, intent(in) :: filter_hydrologyc(:)
+    type(soilhydrology_type), intent(inout) :: soilhydrology_vars
+    type(soilstate_type), intent(in) :: soilstate_vars
+    integer :: fc, c, t, k, k_frz, k_perch, nlevbed
+    real(r8), parameter :: sat_lev = 0.9_r8
+    real(r8) :: s1, s2, z_perch
+
+    do fc = 1, num_hydrologyc
+       c = filter_hydrologyc(fc)
+       soilhydrology_vars%zwt_peat_perched_diag_col(c) = spval
+       t = col_pp%topounit(c)
+       if (.not. use_humhol .or. top_pp%peat_depth(t) <= 0._r8) cycle
+       nlevbed = col_pp%nlevbed(c)
+
+       ! A perched liquid table requires thawed peat over a frozen barrier.
+       k_frz = 0
+       do k = 2, nlevbed
+          if (col_es%t_soisno(c,k-1) > tfrz .and. col_es%t_soisno(c,k) <= tfrz) then
+             k_frz = k
+             exit
+          endif
+       enddo
+       if (k_frz == 0) cycle
+       if (soilhydrology_vars%zwt_col(c) <= col_pp%zi(c,k_frz-1)) cycle
+
+       ! Count liquid filling available pore space in the thawed layer just
+       ! above the barrier, not ice occupying pores within the barrier.
+       s2 = col_ws%h2osoi_liq(c,k_frz-1) / &
+            (col_pp%dz(c,k_frz-1)*denh2o* &
+             max(soilstate_vars%eff_porosity_col(c,k_frz-1), tiny(1._r8)))
+       if (s2 <= sat_lev) cycle
+
+       k_perch = 0
+       do k = k_frz-2, 1, -1
+          s1 = col_ws%h2osoi_liq(c,k) / &
+               (col_pp%dz(c,k)*denh2o* &
+                max(soilstate_vars%eff_porosity_col(c,k), tiny(1._r8)))
+          if (s1 <= sat_lev) then
+             k_perch = k
+             exit
+          endif
+          s2 = s1
+       enddo
+
+       if (k_perch == 0) then
+          z_perch = 0._r8
+       else
+          z_perch = col_pp%z(c,k_perch) + &
+               (sat_lev-s1)*(col_pp%z(c,k_perch+1)-col_pp%z(c,k_perch))/(s2-s1)
+       endif
+       soilhydrology_vars%zwt_peat_perched_diag_col(c) = &
+            max(0._r8, min(col_pp%zi(c,k_frz-1), z_perch))
+    enddo
+  end subroutine DiagnosePeatPerchedWaterTable
 
   !-----------------------------------------------------------------------
   subroutine ELMVICMap(bounds, numf, filter, &

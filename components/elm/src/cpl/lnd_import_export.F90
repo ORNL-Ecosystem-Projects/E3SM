@@ -87,7 +87,7 @@ contains
     integer  :: swrad_period_len, swrad_period_start, thishr, thismin
     real(r8) :: timetemp(2)
     real(r8) :: latixy(500000), longxy(500000)
-    integer ::  ierr, varid, dimid, yr, mon, day, tod, nindex(2), caldaym(13)
+    integer ::  ierr, varid, dimid, met_xtype, yr, mon, day, tod, nindex(2), caldaym(13)
     integer ::  popdens_nlon, popdens_nlat, popdens_lon_dimid, popdens_lat_dimid
     integer ::  lightng_nlon, lightng_nlat, lightng_ntime
     integer ::  lightng_lon_dimid, lightng_lat_dimid, lightng_time_dimid
@@ -470,9 +470,21 @@ contains
             atm2lnd_vars%timelen_spinup(v) = nyears_spinup*(365*nint(24./atm2lnd_vars%timeres(v)))
     
             ierr = nf90_inq_varid(met_ncids(v), trim(atm2lnd_vars%metvars(v)), varid)
+            if (ierr /= nf90_noerr) call endrun(sub//' ERROR: Missing CPL_BYPASS meteorology variable '// &
+                 trim(atm2lnd_vars%metvars(v))//' in '//trim(metdata_fname))
+            ierr = nf90_inquire_variable(met_ncids(v), varid, xtype=met_xtype)
+            if (ierr /= nf90_noerr) call endrun(sub//' ERROR: Could not inspect CPL_BYPASS meteorology variable '// &
+                 trim(atm2lnd_vars%metvars(v))//' in '//trim(metdata_fname))
+            if (met_xtype /= nf90_short) call endrun(sub// &
+                 ' ERROR: CPL_BYPASS requires packed int16 meteorology for '// &
+                 trim(atm2lnd_vars%metvars(v))//' in '//trim(metdata_fname))
             !get the conversion factors
             ierr = nf90_get_att(met_ncids(v), varid, 'scale_factor', atm2lnd_vars%scale_factors(v))
+            if (ierr /= nf90_noerr) call endrun(sub//' ERROR: Missing scale_factor for '// &
+                 trim(atm2lnd_vars%metvars(v))//' in '//trim(metdata_fname))
             ierr = nf90_get_att(met_ncids(v), varid, 'add_offset', atm2lnd_vars%add_offsets(v))
+            if (ierr /= nf90_noerr) call endrun(sub//' ERROR: Missing add_offset for '// &
+                 trim(atm2lnd_vars%metvars(v))//' in '//trim(metdata_fname))
             !get the met data         
             starti(1) = 1
             starti(2) = gtoget

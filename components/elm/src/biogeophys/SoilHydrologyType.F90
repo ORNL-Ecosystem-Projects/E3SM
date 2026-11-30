@@ -35,6 +35,7 @@ Module SoilHydrologyType
      real(r8), pointer :: zwt_col           (:)    => null() ! col water table depth
      real(r8), pointer :: zwts_col          (:)    => null() ! col water table depth, the shallower of the two water depths
      real(r8), pointer :: zwt_perched_col   (:)    => null() ! col perched water table depth
+     real(r8), pointer :: zwt_peat_perched_diag_col (:) => null() ! diagnostic liquid table above frozen peat
      real(r8), pointer :: wa_col            (:)    => null() ! col water in the unconfined aquifer (mm)
      real(r8), pointer :: beg_wa_grc        (:)    => null() ! grid-level water in the unconfined aquifer at beginning of the time step (mm)
      real(r8), pointer :: end_wa_grc        (:)    => null() ! grid-level water in the unconfined aquifer at end of the time step (mm)
@@ -128,6 +129,7 @@ contains
     allocate(this%zwt_col           (begc:endc))                 ; this%zwt_col           (:)     = spval
     allocate(this%qflx_bot_col      (begc:endc))                 ; this%qflx_bot_col      (:)     = spval
     allocate(this%zwt_perched_col   (begc:endc))                 ; this%zwt_perched_col   (:)     = spval
+    allocate(this%zwt_peat_perched_diag_col(begc:endc))         ; this%zwt_peat_perched_diag_col(:) = spval
     allocate(this%zwts_col          (begc:endc))                 ; this%zwts_col          (:)     = spval
 
     allocate(this%wa_col            (begc:endc))                 ; this%wa_col            (:)     = spval
@@ -223,6 +225,11 @@ contains
     call hist_addfld1d (fname='ZWT_PERCH',  units='m',  &
          avgflag='A', long_name='perched water table depth (vegetated landunits only)', &
          ptr_col=this%zwt_perched_col, l2g_scale_type='veg')
+
+    this%zwt_peat_perched_diag_col(begc:endc) = spval
+    call hist_addfld1d (fname='ZWT_PEAT_PERCH_DIAG', units='m', &
+         avgflag='A', long_name='diagnostic liquid water table above frozen peat; no drainage', &
+         ptr_col=this%zwt_peat_perched_diag_col, l2g_scale_type='veg', default='inactive')
 
   end subroutine InitHistory
 

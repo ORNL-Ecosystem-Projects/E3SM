@@ -48,6 +48,7 @@ contains
     use abortutils     , only : endrun         
     use TopounitType   , only : top_pp
     use VegetationType , only : veg_pp
+    use elm_varctl     , only : use_moss_understory, use_cn
     !
     ! !ARGUMENTS:
     implicit none
@@ -72,7 +73,8 @@ contains
        rootfr_zeng(bounds%begp:bounds%endp, 1:nlevsoi) = zeng2001_rootfr(bounds, nlevsoi, nlev2bed)
        rootfr_peatland(bounds%begp:bounds%endp, 1:nlevsoi) = peatland_rootfr(bounds, nlevsoi, nlev2bed)
        do p = bounds%begp, bounds%endp
-          if (veg_pp%wtcol(p) <= 0._r8) cycle
+          if (veg_pp%wtcol(p) <= 0._r8 .and. .not. &
+               (use_moss_understory .and. use_cn .and. veg_pp%is_moss_bgc_overlay(p))) cycle
           t = veg_pp%topounit(p)
           if (is_peatland_topounit(t)) then
              rootfr(p,1:nlevsoi) = rootfr_peatland(p,1:nlevsoi)
@@ -108,7 +110,7 @@ contains
     use shr_kind_mod   , only : r8 => shr_kind_r8
     use decompMod      , only : bounds_type
     use abortutils     , only : endrun
-    use elm_varctl     , only : iulog
+    use elm_varctl     , only : iulog, use_moss_understory, use_cn
     use elm_varcon     , only : namep
     use shr_infnan_mod , only : isnan => shr_infnan_isnan
     use VegetationType , only : veg_pp
@@ -128,7 +130,8 @@ contains
     !------------------------------------------------------------------------
 
     do p = bounds%begp, bounds%endp
-       if (veg_pp%wtcol(p) <= 0._r8) cycle
+       if (veg_pp%wtcol(p) <= 0._r8 .and. .not. &
+            (use_moss_understory .and. use_cn .and. veg_pp%is_moss_bgc_overlay(p))) cycle
        profile_sum = sum(rootfr(p,1:nlevsoi))
        invalid_profile = profile_sum > 1._r8 + 1.e-10_r8
        do lev = 1, nlevsoi

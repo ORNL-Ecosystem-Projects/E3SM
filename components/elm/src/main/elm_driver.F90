@@ -21,6 +21,7 @@ module elm_driver
   use elm_varctl             , only : nsrest, nsrStartup
   use elm_varctl             , only : fates_radiation_model
   use elm_varctl             , only : finidat
+  use elm_varctl             , only : use_moss_understory
   use elm_time_manager       , only : get_step_size, get_curr_date, get_ref_date, get_nstep, is_beg_curr_day, get_curr_time_string
   use elm_time_manager       , only : get_curr_calday, get_days_per_year
   use elm_varpar             , only : nlevsno, nlevgrnd, crop_prog
@@ -417,13 +418,13 @@ contains
        if(use_cn) then
           call veg_cs%Summary(bounds_clump, &
                filter(nc)%num_soilc, filter(nc)%soilc, &
-               filter(nc)%num_soilp, filter(nc)%soilp, col_cs)
+               filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, col_cs)
           call veg_ns%Summary(bounds_clump, &
                filter(nc)%num_soilc, filter(nc)%soilc, &
-               filter(nc)%num_soilp, filter(nc)%soilp, col_ns)
+               filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, col_ns)
           call veg_ps%Summary(bounds_clump, &
                filter(nc)%num_soilc, filter(nc)%soilc, &
-               filter(nc)%num_soilp, filter(nc)%soilp, col_ps)
+               filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, col_ps)
 
        elseif(use_fates)then
           ! In this scenario, we simply zero all of the
@@ -495,15 +496,15 @@ contains
              if(use_cn) then
                 call veg_cs%Summary(bounds_clump, &
                      filter(nc)%num_soilc, filter(nc)%soilc, &
-                     filter(nc)%num_soilp, filter(nc)%soilp, col_cs)
+                     filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, col_cs)
 
                 call veg_ns%Summary(bounds_clump, &
                      filter(nc)%num_soilc, filter(nc)%soilc, &
-                     filter(nc)%num_soilp, filter(nc)%soilp, col_ns)
+                     filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, col_ns)
 
                 call veg_ps%Summary(bounds_clump, &
                      filter(nc)%num_soilc, filter(nc)%soilc, &
-                     filter(nc)%num_soilp, filter(nc)%soilp, col_ps)
+                     filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, col_ps)
 
              elseif(use_fates)then
                 ! In this scenario, we simply zero all of the
@@ -583,13 +584,13 @@ contains
        if (use_cn) then
           call veg_cs%Summary(bounds_clump, &
                filter(nc)%num_soilc, filter(nc)%soilc, &
-               filter(nc)%num_soilp, filter(nc)%soilp, col_cs)
+               filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, col_cs)
           call veg_ns%Summary(bounds_clump, &
                filter(nc)%num_soilc, filter(nc)%soilc, &
-               filter(nc)%num_soilp, filter(nc)%soilp, col_ns)
+               filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, col_ns)
           call veg_ps%Summary(bounds_clump, &
                filter(nc)%num_soilc, filter(nc)%soilc, &
-               filter(nc)%num_soilp, filter(nc)%soilp, col_ps)
+               filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, col_ps)
        elseif(use_fates)then
           ! In this scenario, we simply zero all of the
           ! column level variables that would had been upscaled
@@ -825,6 +826,10 @@ contains
             atm2lnd_vars, canopystate_vars, cnstate_vars, energyflux_vars,               &
             frictionvel_vars, soilstate_vars, solarabs_vars, surfalb_vars,               &
             ch4_vars, photosyns_vars )
+       if (use_moss_understory) then
+          call photosyns_vars%ColumnMossSummary(bounds_clump, &
+               filter(nc)%num_soilc, filter(nc)%soilc)
+       end if
        call t_stopf('canflux')
 
        ! Fluxes for all urban landunits
@@ -1084,7 +1089,7 @@ contains
              !===========================================================================================
              call EcosystemDynNoLeaching1(bounds_clump,         &
                        filter(nc)%num_soilc, filter(nc)%soilc,  &
-                       filter(nc)%num_soilp, filter(nc)%soilp,  &
+                       filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp,  &
                        filter(nc)%num_pcropp, filter(nc)%pcropp, &
                        filter(nc)%num_ppercropp, filter(nc)%ppercropp, &
                        cnstate_vars,            &
@@ -1162,7 +1167,7 @@ contains
 
              call EcosystemDynNoLeaching2(bounds_clump,                &
                    filter(nc)%num_soilc, filter(nc)%soilc,             &
-                   filter(nc)%num_soilp, filter(nc)%soilp,             &
+                   filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp,             &
                    filter(nc)%num_pcropp, filter(nc)%pcropp, doalb,    &
                    filter(nc)%num_ppercropp, filter(nc)%ppercropp,     &
                    cnstate_vars,  atm2lnd_vars,          &
@@ -1176,7 +1181,7 @@ contains
              if(.not.use_fates)then
                call AnnualUpdate(bounds_clump,            &
                     filter(nc)%num_soilc, filter(nc)%soilc, &
-                    filter(nc)%num_soilp, filter(nc)%soilp, &
+                    filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp, &
                     cnstate_vars)
              end if
              
@@ -1327,7 +1332,7 @@ contains
           if (.not. is_active_betr_bgc)then
             call EcosystemDynLeaching(bounds_clump,                &
                filter(nc)%num_soilc, filter(nc)%soilc,             &
-               filter(nc)%num_soilp, filter(nc)%soilp,             &
+               filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp,             &
                filter(nc)%num_pcropp, filter(nc)%pcropp, doalb,    &
                cnstate_vars,  frictionvel_vars, canopystate_vars )
          end if
@@ -1356,7 +1361,7 @@ contains
        end if
 
        if (use_cn .and. doalb) then
-           call VegStructUpdate(filter(nc)%num_soilp, filter(nc)%soilp,   &
+           call VegStructUpdate(filter(nc)%num_bgcsoilp, filter(nc)%bgcsoilp,   &
                 frictionvel_vars, cnstate_vars, &
                 canopystate_vars, crop_vars)
        end if

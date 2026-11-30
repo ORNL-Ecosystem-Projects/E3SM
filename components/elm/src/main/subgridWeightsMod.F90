@@ -92,7 +92,7 @@ module subgridWeightsMod
   use shr_kind_mod , only : r8 => shr_kind_r8
   use shr_log_mod  , only : errMsg => shr_log_errMsg
   use abortutils   , only : endrun
-  use elm_varctl   , only : iulog, all_active
+  use elm_varctl   , only : iulog, all_active, use_moss_understory
   use elm_varcon   , only : nameg, namel, namec, namep
   use decompMod    , only : bounds_type
   use GridcellType , only : grc_pp
@@ -157,7 +157,7 @@ contains
     use elm_varpar     , only : maxpatch_glcmec, natpft_size, cft_size
     use shr_infnan_mod , only : nan => shr_infnan_nan, assignment(=)
     use decompMod      , only : BOUNDS_LEVEL_PROC
-    use histFileMod    , only : hist_addfld2d
+    use histFileMod    , only : hist_addfld1d, hist_addfld2d
     !
     ! !ARGUMENTS:
     type(bounds_type), intent(in) :: bounds  ! proc bounds
@@ -196,6 +196,10 @@ contains
     call hist_addfld2d (fname='PCT_NAT_PFT', units='%', type2d='natpft', &
          avgflag='A', long_name='% of each PFT on the natural vegetation (i.e., soil) landunit', &
          ptr_topo=subgrid_weights_diagnostics%pct_nat_pft)
+
+    call hist_addfld1d (fname='BGC_WTCOL', units='fraction', &
+         avgflag='A', long_name='additive biological patch weight relative to column', &
+         ptr_patch=veg_pp%bgc_wtcol, default='inactive')
 
     if (cft_size > 0) then
        call hist_addfld2d (fname='PCT_CFT', units='%', type2d='cft', &
@@ -272,7 +276,8 @@ contains
     type(bounds_type), intent(in) :: bounds  ! bounds
     !
     ! !LOCAL VARIABLES:
-    integer :: t,l,c,p       ! loop counters
+    integer :: t,l,c,p,n_moss ! loop counters and moss patch count
+    real(r8) :: moss_wtcol, host_wtcol
 
     character(len=*), parameter :: subname = 'set_active'
     !------------------------------------------------------------------------
@@ -299,13 +304,49 @@ contains
 
     do p = bounds%begp,bounds%endp
        c = veg_pp%column(p)
+       t = col_pp%topounit(c)
        veg_pp%active(p) = is_active_p(p)
+       veg_pp%is_moss_bgc_overlay(p) = use_moss_understory .and. &
+            col_pp%active(c) .and. col_pp%is_soil(c) .and. &
+            top_pp%peat_depth(t) > 0._r8 .and. veg_pp%itype(p) == 18 .and. &
+            veg_pp%wtcol(p) == 0._r8
+       veg_pp%bgc_active(p) = veg_pp%active(p) .or. veg_pp%is_moss_bgc_overlay(p)
+       veg_pp%bgc_wtcol(p) = veg_pp%wtcol(p)
+       if (veg_pp%is_moss_bgc_overlay(p)) veg_pp%bgc_wtcol(p) = 1._r8
        if (veg_pp%active(p) .and. .not. col_pp%active(c)) then
           write(iulog,*) trim(subname),' ERROR: active pft found on inactive column', &
                          'at p = ', p, ', c = ', c
           call endrun(decomp_index=p, elmlevel=namep, msg=errMsg(__FILE__, __LINE__))
        end if
     end do
+
+    if (use_moss_understory) then
+       do c = bounds%begc,bounds%endc
+          t = col_pp%topounit(c)
+          if (.not. col_pp%active(c) .or. .not. col_pp%is_soil(c) .or. &
+               top_pp%peat_depth(t) <= 0._r8) cycle
+          n_moss = 0
+          moss_wtcol = 0._r8
+          host_wtcol = 0._r8
+          do p = col_pp%pfti(c), col_pp%pftf(c)
+             if (veg_pp%itype(p) == 18) then
+                n_moss = n_moss + 1
+                moss_wtcol = moss_wtcol + veg_pp%wtcol(p)
+             else if (veg_pp%itype(p) > 0) then
+                host_wtcol = host_wtcol + veg_pp%wtcol(p)
+             end if
+          end do
+          if (n_moss /= 1) then
+             write(iulog,*) trim(subname),' ERROR: peat soil column requires one PFT-18 patch, c = ',c
+             call endrun(decomp_index=c, elmlevel=namec, msg=errMsg(__FILE__, __LINE__))
+          end if
+          if (moss_wtcol > 0._r8 .and. host_wtcol > 0._r8) then
+             write(iulog,*) trim(subname), &
+                  ' ERROR: moss understory requires zero physical moss area beneath vascular hosts, c = ', c
+             call endrun(decomp_index=c, elmlevel=namec, msg=errMsg(__FILE__, __LINE__))
+          end if
+       end do
+    end if
 
   end subroutine set_active
 

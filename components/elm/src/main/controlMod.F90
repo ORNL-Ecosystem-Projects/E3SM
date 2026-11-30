@@ -71,9 +71,11 @@ module controlMod
                         use_vsfm, vsfm_satfunc_type, vsfm_use_dynamic_linesearch, &
                         vsfm_lateral_model_type, vsfm_include_seepage_bc, &
                         use_hydrstress, lateral_connectivity, domain_decomp_type, &
-                        use_IM2_hillslope_hydrology, use_humhol, use_fen_bog_drainage, &
+                        use_IM2_hillslope_hydrology, use_humhol, use_peatland_layered_lateral_flow, &
+                        use_fen_bog_drainage, use_lowest_topounit_ksat_drainage, &
                         use_peatland_roots, use_moss_capillary_nutrients, &
-                        use_prognostic_moss_water, &
+                        use_prognostic_moss_water, use_moss_topsoil_ice_limitation, &
+                        use_moss_separate_respiration_stress, &
                         use_peatland_vertical_transport, &
                         use_peatland_compaction_profile, &
                         use_jules_peat_hydraulics, &
@@ -126,7 +128,10 @@ module controlMod
                         use_snicar_frc, use_snicar_ad, use_firn_percolation_and_compaction, &
                         use_extrasnowlayers, use_T_rho_dependent_snowthk, &
                         use_vancouver, use_mexicocity, use_noio, use_finetop_rad, &
-                        use_shrub_moss_shading, use_surface_structure_shading
+                        use_surface_structure_shading, use_moss_understory, &
+                        use_shared_bog_tree_moss_shading, &
+                        use_shared_bog_shrub_moss_shading, &
+                        use_paired_bog_multicanopy, bog_tree_gap_fraction
   !
   ! !PUBLIC TYPES:
   implicit none
@@ -411,8 +416,10 @@ contains
     namelist /elm_inparm/ &
          use_IM2_hillslope_hydrology
 
-    namelist /elm_inparm/ use_humhol, use_fen_bog_drainage, use_peatland_roots, &
+    namelist /elm_inparm/ use_humhol, use_peatland_layered_lateral_flow, &
+         use_fen_bog_drainage, use_lowest_topounit_ksat_drainage, use_peatland_roots, &
          use_moss_capillary_nutrients, use_prognostic_moss_water, &
+         use_moss_topsoil_ice_limitation, use_moss_separate_respiration_stress, &
          use_peatland_vertical_transport, &
          use_peatland_compaction_profile, use_jules_peat_hydraulics, &
          use_deep_soil_heating, &
@@ -437,8 +444,11 @@ contains
          use_erosion, ero_ccycle
 
     namelist /elm_inparm/ &
-         use_top_solar_rad, use_finetop_rad, use_shrub_moss_shading, &
-         use_surface_structure_shading
+         use_top_solar_rad, use_finetop_rad, &
+         use_surface_structure_shading, use_moss_understory, &
+         use_shared_bog_tree_moss_shading, &
+         use_shared_bog_shrub_moss_shading, use_paired_bog_multicanopy, &
+         bog_tree_gap_fraction
 
     namelist /elm_mosart/ &
          lnd_rof_coupling_nstep
@@ -1168,7 +1178,11 @@ contains
     call mpi_bcast (const_climate_hist, 1, MPI_LOGICAL, 0, mpicom, ier)
     call mpi_bcast (use_top_solar_rad, 1, MPI_LOGICAL, 0, mpicom, ier)  ! TOP solar radiation parameterization
     call mpi_bcast (use_finetop_rad, 1, MPI_LOGICAL, 0, mpicom, ier)  ! fineTOP radiation parameterization
-    call mpi_bcast (use_shrub_moss_shading, 1, MPI_LOGICAL, 0, mpicom, ier)
+    call mpi_bcast (use_moss_understory, 1, MPI_LOGICAL, 0, mpicom, ier)
+    call mpi_bcast (use_shared_bog_tree_moss_shading, 1, MPI_LOGICAL, 0, mpicom, ier)
+    call mpi_bcast (use_shared_bog_shrub_moss_shading, 1, MPI_LOGICAL, 0, mpicom, ier)
+    call mpi_bcast (use_paired_bog_multicanopy, 1, MPI_LOGICAL, 0, mpicom, ier)
+    call mpi_bcast (bog_tree_gap_fraction, 1, MPI_REAL8, 0, mpicom, ier)
     call mpi_bcast (use_surface_structure_shading, 1, MPI_LOGICAL, 0, mpicom, ier)
     
     ! glacier_mec variables
@@ -1221,10 +1235,14 @@ contains
     ! hillslope connectivity via topounits
     call mpi_bcast (use_IM2_hillslope_hydrology, 1, MPI_LOGICAL, 0, mpicom, ier)
     call mpi_bcast (use_humhol, 1, MPI_LOGICAL, 0, mpicom, ier)
+    call mpi_bcast (use_peatland_layered_lateral_flow, 1, MPI_LOGICAL, 0, mpicom, ier)
     call mpi_bcast (use_fen_bog_drainage, 1, MPI_LOGICAL, 0, mpicom, ier)
+    call mpi_bcast (use_lowest_topounit_ksat_drainage, 1, MPI_LOGICAL, 0, mpicom, ier)
     call mpi_bcast (use_peatland_roots, 1, MPI_LOGICAL, 0, mpicom, ier)
     call mpi_bcast (use_moss_capillary_nutrients, 1, MPI_LOGICAL, 0, mpicom, ier)
     call mpi_bcast (use_prognostic_moss_water, 1, MPI_LOGICAL, 0, mpicom, ier)
+    call mpi_bcast (use_moss_topsoil_ice_limitation, 1, MPI_LOGICAL, 0, mpicom, ier)
+    call mpi_bcast (use_moss_separate_respiration_stress, 1, MPI_LOGICAL, 0, mpicom, ier)
     call mpi_bcast (use_peatland_vertical_transport, 1, MPI_LOGICAL, 0, mpicom, ier)
     call mpi_bcast (use_peatland_compaction_profile, 1, MPI_LOGICAL, 0, mpicom, ier)
     call mpi_bcast (use_jules_peat_hydraulics, 1, MPI_LOGICAL, 0, mpicom, ier)
@@ -1241,8 +1259,11 @@ contains
     call mpi_bcast (soil_heating_controller_timescale_days, 1, MPI_REAL8, 0, mpicom, ier)
     call mpi_bcast (soil_heating_max_power, 1, MPI_REAL8, 0, mpicom, ier)
     !$acc update device(use_peatland_vertical_transport)
+    !$acc update device(use_peatland_layered_lateral_flow)
     !$acc update device(use_moss_capillary_nutrients)
     !$acc update device(use_prognostic_moss_water)
+    !$acc update device(use_moss_topsoil_ice_limitation)
+    !$acc update device(use_moss_separate_respiration_stress)
     !$acc update device(use_peatland_compaction_profile)
     !$acc update device(use_jules_peat_hydraulics)
 
@@ -1253,6 +1274,19 @@ contains
     if (use_fen_bog_drainage .and. .not. use_humhol) then
        call endrun(msg=' ERROR: use_fen_bog_drainage=.true. requires '//&
             'use_humhol=.true.'//errMsg(__FILE__, __LINE__))
+    end if
+    if (use_lowest_topounit_ksat_drainage .and. .not. use_fen_bog_drainage) then
+       call endrun(msg=' ERROR: use_lowest_topounit_ksat_drainage=.true. requires '//&
+            'use_fen_bog_drainage=.true.'//errMsg(__FILE__, __LINE__))
+    end if
+
+    if (use_peatland_layered_lateral_flow .and. .not. use_humhol) then
+       call endrun(msg=' ERROR: use_peatland_layered_lateral_flow=.true. requires '//&
+            'use_humhol=.true.'//errMsg(__FILE__, __LINE__))
+    end if
+    if (use_peatland_layered_lateral_flow .and. use_vsfm) then
+       call endrun(msg=' ERROR: layered peatland lateral flow requires the '//&
+            'standard soil-water solver'//errMsg(__FILE__, __LINE__))
     end if
 
     if (use_peatland_roots .and. .not. use_humhol) then
@@ -1266,6 +1300,38 @@ contains
     end if
     if (use_prognostic_moss_water .and. .not. use_humhol) then
        call endrun(msg=' ERROR: use_prognostic_moss_water=.true. requires '//&
+            'use_humhol=.true.'//errMsg(__FILE__, __LINE__))
+    end if
+    if (use_moss_understory .and. &
+         (.not. use_humhol .or. .not. use_prognostic_moss_water .or. &
+          (.not. use_cn .and. .not. use_lai_streams) .or. &
+          (use_cn .and. (use_fates .or. use_betr .or. use_c13)))) then
+       call endrun(msg=' ERROR: use_moss_understory requires peatland prognostic moss water, '//&
+            'SP LAI streams or CN; CN excludes FATES, BeTR, and C13'//errMsg(__FILE__, __LINE__))
+    end if
+    if (use_shared_bog_tree_moss_shading .and. .not. use_moss_understory) then
+       call endrun(msg=' ERROR: use_shared_bog_tree_moss_shading requires '//&
+            'use_moss_understory=.true.'//errMsg(__FILE__, __LINE__))
+    end if
+    if (use_shared_bog_shrub_moss_shading .and. &
+         .not. use_shared_bog_tree_moss_shading) then
+       call endrun(msg=' ERROR: use_shared_bog_shrub_moss_shading requires '//&
+            'use_shared_bog_tree_moss_shading=.true.'//errMsg(__FILE__, __LINE__))
+    end if
+    if (use_paired_bog_multicanopy .and. &
+         (.not. use_humhol .or. .not. use_moss_understory)) then
+       call endrun(msg=' ERROR: use_paired_bog_multicanopy requires '//&
+            'use_humhol=.true. and use_moss_understory=.true.'//errMsg(__FILE__, __LINE__))
+    end if
+    if (bog_tree_gap_fraction < 0._r8 .or. bog_tree_gap_fraction > 1._r8) then
+       call endrun(msg=' ERROR: bog_tree_gap_fraction must be in [0,1]'//errMsg(__FILE__, __LINE__))
+    end if
+    if (use_moss_topsoil_ice_limitation .and. .not. use_humhol) then
+       call endrun(msg=' ERROR: use_moss_topsoil_ice_limitation=.true. requires '//&
+            'use_humhol=.true.'//errMsg(__FILE__, __LINE__))
+    end if
+    if (use_moss_separate_respiration_stress .and. .not. use_humhol) then
+       call endrun(msg=' ERROR: use_moss_separate_respiration_stress=.true. requires '//&
             'use_humhol=.true.'//errMsg(__FILE__, __LINE__))
     end if
     if (use_peatland_vertical_transport .and. .not. use_humhol) then
@@ -1443,10 +1509,14 @@ contains
     write(iulog,*) '    use_betr = ', use_betr
     write(iulog,*) '    use_IM2_hillslope_hydrology = ', use_IM2_hillslope_hydrology
     write(iulog,*) '    use_humhol = ', use_humhol
+    write(iulog,*) '    use_peatland_layered_lateral_flow = ', use_peatland_layered_lateral_flow
     write(iulog,*) '    use_fen_bog_drainage = ', use_fen_bog_drainage
+    write(iulog,*) '    use_lowest_topounit_ksat_drainage = ', use_lowest_topounit_ksat_drainage
     write(iulog,*) '    use_peatland_roots = ', use_peatland_roots
     write(iulog,*) '    use_moss_capillary_nutrients = ', use_moss_capillary_nutrients
     write(iulog,*) '    use_prognostic_moss_water = ', use_prognostic_moss_water
+    write(iulog,*) '    use_moss_topsoil_ice_limitation = ', use_moss_topsoil_ice_limitation
+    write(iulog,*) '    use_moss_separate_respiration_stress = ', use_moss_separate_respiration_stress
     write(iulog,*) '    use_peatland_vertical_transport = ', use_peatland_vertical_transport
     write(iulog,*) '    use_peatland_compaction_profile = ', use_peatland_compaction_profile
     write(iulog,*) '    use_jules_peat_hydraulics = ', use_jules_peat_hydraulics
@@ -1461,7 +1531,11 @@ contains
             soil_heating_controller_timescale_days
        write(iulog,*) '    soil_heating_max_power = ', soil_heating_max_power
     end if
-    write(iulog,*) '    use_shrub_moss_shading = ', use_shrub_moss_shading
+    write(iulog,*) '    use_moss_understory = ', use_moss_understory
+    write(iulog,*) '    use_shared_bog_tree_moss_shading = ', use_shared_bog_tree_moss_shading
+    write(iulog,*) '    use_shared_bog_shrub_moss_shading = ', use_shared_bog_shrub_moss_shading
+    write(iulog,*) '    use_paired_bog_multicanopy = ', use_paired_bog_multicanopy
+    write(iulog,*) '    bog_tree_gap_fraction = ', bog_tree_gap_fraction
     write(iulog,*) '    use_surface_structure_shading = ', use_surface_structure_shading
     write(iulog,*) '    use_atm_downscaling_to_topunit = ', use_atm_downscaling_to_topunit
     write(iulog,*) '    precip_downscaling_method = ', precip_downscaling_method

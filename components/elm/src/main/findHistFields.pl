@@ -257,6 +257,7 @@ my %pool_name = (
                      L1=> { hist=>'LITR1',      long=>'litter 1'            },
                      L2=> { hist=>'LITR2',      long=>'litter 2'            },
                      L3=> { hist=>'LITR3',      long=>'litter 3'            },
+                     ML=> { hist=>'MOSSLITR',   long=>'moss litter'         },
                      CWD=>{ hist=>'CWD',        long=>'coarse woody debris' },
                      S1=> { hist=>'SOIL1',      long=>'soil 1'              },
                      S2=> { hist=>'SOIL2',      long=>'soil 2'              },

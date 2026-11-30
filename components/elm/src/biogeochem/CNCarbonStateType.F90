@@ -17,7 +17,7 @@ module CNCarbonStateType
   use VegetationPropertiesType         , only : veg_vp
   use abortutils             , only : endrun
   use spmdMod                , only : masterproc 
-  use subgridAveMod          , only : p2c
+  use subgridAveMod          , only : p2c, p2c_bgc_1d_filter
   use LandunitType           , only : lun_pp                
   use ColumnType             , only : col_pp                
   use elm_varctl             , only : nu_com, use_fates, use_crop
@@ -910,19 +910,19 @@ contains
     end do
 
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%totpftc_patch(bounds%begp:bounds%endp), &
          this%totpftc_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%totvegc_patch(bounds%begp:bounds%endp), &
          this%totvegc_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%totvegc_abg_patch(bounds%begp:bounds%endp), &
          this%totvegc_abg_col(bounds%begc:bounds%endc))
     if ( crop_prog )then
-      call p2c(bounds, num_soilc, filter_soilc, &
+      call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
             this%cropseedc_deficit_patch(bounds%begp:bounds%endp), &
             cropseedc_deficit_col(bounds%begc:bounds%endc))
     end if

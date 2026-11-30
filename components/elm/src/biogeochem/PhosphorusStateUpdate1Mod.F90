@@ -6,7 +6,7 @@ module PhosphorusStateUpdate1Mod
   ! !USES:
   use shr_kind_mod           , only: r8 => shr_kind_r8
   use elm_varpar             , only : nlevdecomp, ndecomp_pools, ndecomp_cascade_transitions
-  use elm_varpar             , only : crop_prog, i_met_lit, i_cel_lit, i_lig_lit, i_cwd
+  use elm_varpar             , only : crop_prog, i_met_lit, i_cel_lit, i_lig_lit, i_moss_lit, i_cwd
   use elm_varctl             , only : iulog
   use pftvarcon              , only : iscft
   use soilorder_varcon       , only : smax,ks_sorption
@@ -17,7 +17,7 @@ module PhosphorusStateUpdate1Mod
   use tracer_varcon          , only : is_active_betr_bgc
   ! bgc interface & pflotran:
   use elm_varctl             , only : use_pflotran, pf_cmode
-  use elm_varctl             , only : nu_com
+  use elm_varctl             , only : nu_com, use_moss_understory, use_microbe_methane
   ! forest fertilization experiment
   use elm_time_manager       , only : get_curr_date
   use CNStateType            , only : fert_type , fert_continue, fert_dose, fert_start, fert_end
@@ -158,6 +158,8 @@ contains
 
                   col_pf%decomp_ppools_sourcesink(c,j,i_lig_lit) = &
                        col_pf%phenology_p_to_litr_lig_p(c,j) * dt
+                  if (use_microbe_methane) col_pf%decomp_ppools_sourcesink(c,j,i_moss_lit) = &
+                       col_pf%phenology_p_to_moss_litter_p(c,j) * dt
 
                end do
             end do
@@ -295,7 +297,10 @@ contains
               ! uptake from soil mineral N pool
               veg_ps%ppool(p) = &
                     veg_ps%ppool(p) + veg_pf%sminp_to_ppool(p)*dt
-              if (nu_com .ne. 'RD') veg_ps%ppool(p) = veg_ps%ppool(p) + veg_pf%supplement_to_plantp(p)*dt
+              if (nu_com .ne. 'RD' .or. use_moss_understory) then
+                 ! Includes the reserve refill portion of external P in RD peatlands.
+                 veg_ps%ppool(p) = veg_ps%ppool(p) + veg_pf%supplement_to_plantp(p)*dt
+              end if
               if (NFIX_PTASE_plant) veg_ps%ppool(p) = veg_ps%ppool(p) + veg_pf%biochem_pmin_to_plant(p)*dt
 
               ! deployment from retranslocation pool

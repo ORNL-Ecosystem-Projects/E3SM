@@ -7,9 +7,9 @@ module CarbonStateUpdate1Mod
   use shr_kind_mod            , only : r8 => shr_kind_r8
   use decompMod               , only : bounds_type
   use elm_varpar              , only : ndecomp_cascade_transitions, nlevdecomp
-  use elm_varpar              , only : i_met_lit, i_cel_lit, i_lig_lit, i_cwd
+  use elm_varpar              , only : i_met_lit, i_cel_lit, i_lig_lit, i_moss_lit, i_cwd
   use elm_varcon              , only : dzsoi_decomp
-  use elm_varctl              , only : nu_com, use_c13, use_c14
+  use elm_varctl              , only : nu_com, use_c13, use_c14, use_microbe_methane
   use elm_varctl              , only : use_pflotran, pf_cmode, use_fates
   use pftvarcon               , only : iscft
   use CNDecompCascadeConType  , only : decomp_cascade_type
@@ -231,6 +231,8 @@ contains
                        col_cf%phenology_c_to_litr_cel_c(c,j) * dt
                   col_cf%decomp_cpools_sourcesink(c,j,i_lig_lit) = &
                        col_cf%phenology_c_to_litr_lig_c(c,j) * dt
+                  if (use_microbe_methane) col_cf%decomp_cpools_sourcesink(c,j,i_moss_lit) = &
+                       col_cf%phenology_c_to_moss_litter_c(c,j) * dt
                end do
             end do
          end if

@@ -413,8 +413,16 @@ module elm_varctl
   logical, public :: use_lake_wat_storage = .false.
   logical, public :: use_top_solar_rad   = .false.  ! TOP : sub-grid topographic effect on surface solar radiation
   logical, public :: use_finetop_rad     = .false.  ! fineTOP : fine(grid)-scale topographic effect on surface radiation balance (longwave + shortwave)
-  logical, public :: use_shrub_moss_shading = .false. ! apply shrub-canopy attenuation to moss PAR
-  !$acc declare copyin(use_shrub_moss_shading)
+  logical, public :: use_moss_understory = .false. ! moss lower surface, with biological overlay in CN
+  !$acc declare copyin(use_moss_understory)
+  logical, public :: use_shared_bog_tree_moss_shading = .false. ! tree shade shared across bog moss photosynthesis only
+  !$acc declare copyin(use_shared_bog_tree_moss_shading)
+  logical, public :: use_shared_bog_shrub_moss_shading = .false. ! share shrub optical depth across bog moss
+  !$acc declare copyin(use_shared_bog_shrub_moss_shading)
+  logical, public :: use_paired_bog_multicanopy = .false. ! experimental shared canopy air on hummock/hollow pairs
+  !$acc declare copyin(use_paired_bog_multicanopy)
+  real(r8), public :: bog_tree_gap_fraction = 0.25_r8 ! provisional clear-sky fraction when shared tree shading is active
+  !$acc declare copyin(bog_tree_gap_fraction)
   logical, public :: use_surface_structure_shading = .false. ! apply topounit structure shading to ground SW
   !$acc declare copyin(use_surface_structure_shading)
   
@@ -496,10 +504,14 @@ module elm_varctl
   !-----------------------------------------------------------------------
   logical, public            :: use_IM2_hillslope_hydrology  = .false.
   logical, public            :: use_humhol                   = .false.
+  logical, public            :: use_peatland_layered_lateral_flow = .false.
   logical, public            :: use_fen_bog_drainage         = .false.
+  logical, public            :: use_lowest_topounit_ksat_drainage = .false.
   logical, public            :: use_peatland_roots           = .false.
   logical, public            :: use_moss_capillary_nutrients = .false.
   logical, public            :: use_prognostic_moss_water    = .false.
+  logical, public            :: use_moss_topsoil_ice_limitation = .false.
+  logical, public            :: use_moss_separate_respiration_stress = .false.
   logical, public            :: use_peatland_vertical_transport = .false.
   logical, public            :: use_peatland_compaction_profile = .false.
   logical, public            :: use_jules_peat_hydraulics       = .false.
@@ -521,8 +533,11 @@ module elm_varctl
   real(r8), public           :: soil_heating_max_power = 60._r8
 
   !$acc declare copyin(use_peatland_roots)
+  !$acc declare copyin(use_peatland_layered_lateral_flow)
   !$acc declare copyin(use_moss_capillary_nutrients)
   !$acc declare copyin(use_prognostic_moss_water)
+  !$acc declare copyin(use_moss_topsoil_ice_limitation)
+  !$acc declare copyin(use_moss_separate_respiration_stress)
   !$acc declare copyin(use_peatland_vertical_transport)
   !$acc declare copyin(use_peatland_compaction_profile)
   !$acc declare copyin(use_jules_peat_hydraulics)

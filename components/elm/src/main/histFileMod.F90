@@ -12,7 +12,7 @@ module histFileMod
   use shr_sys_mod    , only : shr_sys_flush
   use spmdMod        , only : masterproc
   use abortutils     , only : endrun
-  use elm_varctl     , only : iulog, use_vertsoilc, use_fates, use_extrasnowlayers
+  use elm_varctl     , only : iulog, use_vertsoilc, use_fates, use_extrasnowlayers, use_moss_understory, use_cn
   use elm_varcon     , only : spval, ispval, dzsoi_decomp 
   use elm_varcon     , only : grlnd, nameg, namet, namel, namec, namep
   use decompMod      , only : get_proc_bounds, get_proc_global, bounds_type
@@ -46,7 +46,7 @@ module histFileMod
   ! Constants
   !
   integer , public, parameter :: max_tapes = 6          ! max number of history tapes
-  integer , public, parameter :: max_flds = 2500        ! max number of history fields
+  integer , public, parameter :: max_flds = 3500        ! accommodates Microbe, moss, and isotope fields
   integer , public, parameter :: max_namlen = 64        ! maximum number of characters for field name
   integer , private, parameter :: hist_dim_name_length = 16 ! lenngth of character strings in dimension names
 
@@ -225,7 +225,7 @@ module histFileMod
   end type elmpoint_ra
 
   ! Pointers into datatype  arrays
-  integer, parameter :: max_mapflds = 2500     ! Maximum number of fields to track
+  integer, parameter :: max_mapflds = 3500     ! Includes the Microbe, moss, and isotope fields
   type (elmpoint_rs), public :: elmptr_rs(max_mapflds) ! Real scalar data (1D)
   type (elmpoint_ra), public :: elmptr_ra(max_mapflds) ! Real array data (2D)
   !
@@ -1267,7 +1267,11 @@ contains
        ! to determine whether that point should be assigned spval
        if (type1d == namep) then
           check_active = .true.
-          active => veg_pp%active
+          if (use_moss_understory .and. use_cn) then
+             active => veg_pp%bgc_active
+          else
+             active => veg_pp%active
+          end if
        else if (type1d == namec) then
           check_active = .true.
           active => col_pp%active
@@ -1664,7 +1668,11 @@ contains
        ! to determine whether that point should be assigned spval
        if (type1d == namep) then
           check_active = .true.
-          active => veg_pp%active
+          if (use_moss_understory .and. use_cn) then
+             active => veg_pp%bgc_active
+          else
+             active => veg_pp%active
+          end if
        else if (type1d == namec) then
           check_active = .true.
           active => col_pp%active
@@ -3368,6 +3376,9 @@ contains
           call ncd_defvar(varname='pfts1d_wtcol', xtype=ncd_double, dim1name=namep, &
                long_name='pft weight relative to corresponding column', ncid=ncid)
 
+          call ncd_defvar(varname='pfts1d_bgc_wtcol', xtype=ncd_double, dim1name=namep, &
+               long_name='additive biological pft weight relative to corresponding column', ncid=ncid)
+
           call ncd_defvar(varname='pfts1d_itype_veg', xtype=ncd_int, dim1name=namep, &
                long_name='pft vegetation type', ncid=ncid)
 
@@ -3377,6 +3388,9 @@ contains
 
           call ncd_defvar(varname='pfts1d_active', xtype=ncd_log, dim1name=namep, &
                long_name='true => do computations on this pft', ncid=ncid)
+
+          call ncd_defvar(varname='pfts1d_bgc_active', xtype=ncd_log, dim1name=namep, &
+               long_name='true => pft has biological state, including moss overlays', ncid=ncid)
 
     else if (mode == 'write') then
 
@@ -3523,6 +3537,7 @@ contains
        call ncd_io(varname='pfts1d_topounit'  , data=veg_pp%topounit , dim1name=namep, ncid=ncid, flag='write')
        call ncd_io(varname='pfts1d_wtlunit'  , data=veg_pp%wtlunit , dim1name=namep, ncid=ncid, flag='write')
        call ncd_io(varname='pfts1d_wtcol'    , data=veg_pp%wtcol   , dim1name=namep, ncid=ncid, flag='write')
+       call ncd_io(varname='pfts1d_bgc_wtcol', data=veg_pp%bgc_wtcol, dim1name=namep, ncid=ncid, flag='write')
        call ncd_io(varname='pfts1d_itype_veg', data=veg_pp%itype   , dim1name=namep, ncid=ncid, flag='write')
 
        do p = bounds%begp,bounds%endp
@@ -3530,6 +3545,7 @@ contains
        enddo
        call ncd_io(varname='pfts1d_itype_lunit', data=iparr      , dim1name=namep, ncid=ncid, flag='write')
        call ncd_io(varname='pfts1d_active'   , data=veg_pp%active  , dim1name=namep, ncid=ncid, flag='write')
+       call ncd_io(varname='pfts1d_bgc_active', data=veg_pp%bgc_active, dim1name=namep, ncid=ncid, flag='write')
 
        deallocate(rgarr,rtarr,rlarr,rcarr,rparr)
        deallocate(igarr,itarr,ilarr,icarr,iparr)

@@ -49,7 +49,7 @@ module AllocationMod
   use pftvarcon, only: iscft, percrop, nwcereal, nwcerealirrig
   use pftvarcon, only: npcropmin, declfact, bfact, aleaff, arootf, astemf, noveg
   use pftvarcon, only: arooti, fleafi, allconsl, allconss, grperc, grpnow, nsoybean
-  use subgridAveMod, only: p2c_1d_filter
+  use subgridAveMod, only: p2c_bgc_1d_filter
   use timeInfoMod, only : dtime_mod
 
   !
@@ -465,11 +465,11 @@ contains
       call TotalNPDemand(num_soilp, filter_soilp, photosyns_vars, &
                 canopystate_vars, crop_vars, cnstate_vars, dt)
       ! now use the p2c routine to get the column-averaged plant_ndemand
-      call p2c_1d_filter(bounds, num_soilc, & 
+      call p2c_bgc_1d_filter(bounds, num_soilc, &
         filter_soilc, plant_ndemand(begp:endp),  plant_ndemand_col(begc:endc))
 
       !!! add phosphorus
-      call p2c_1d_filter(bounds, num_soilc, filter_soilc, &
+      call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         plant_pdemand(begp:endp), plant_pdemand_col(begc:endc))
 
       !!! Starting resolving N limitation
@@ -527,7 +527,7 @@ contains
     real(r8):: cpl,cpfr,cplw,cpdw,cpg                                    !C:N ratios for leaf, fine root, and wood
     integer, parameter :: cphase_gf = 3                                  !Crop phenology phase grain fill
     integer, parameter :: max_lai   = 1                                  !Maximum allowed lai
-    integer :: ivt, fp, p
+    integer :: ivt, fp, p, c
 
     ! LOCAL VARAIBLES for sugarcane allocation based on Colmanetti et al., 2024  10.1016/j.eja.2023.127061
     real(r8), parameter :: rootd      = 0.3_r8   ! root decline parameter
@@ -679,17 +679,33 @@ contains
          ! since they are not always allocated AND nag compiler will complain if you try to
          ! to have an associate statement with unallocated memory
 
-         psnsun_to_cpool(p)   = psnsun(p) * laisun(p) * 12.011e-6_r8
-         psnshade_to_cpool(p) = psnsha(p) * laisha(p) * 12.011e-6_r8
+         if (veg_pp%is_moss_bgc_overlay(p)) then
+            ! The lower-surface solve has already combined the host-patch
+            ! moss fluxes per unit column area. The biological PFT-18 patch
+            ! carries that flux once, with bgc_wtcol=1.
+            c = veg_pp%column(p)
+            psnsun_to_cpool(p) = max(0._r8, photosyns_vars%moss_understory_fpsn_col(c)) * 12.011e-6_r8
+            psnshade_to_cpool(p) = 0._r8
+         else
+            psnsun_to_cpool(p)   = psnsun(p) * laisun(p) * 12.011e-6_r8
+            psnshade_to_cpool(p) = psnsha(p) * laisha(p) * 12.011e-6_r8
+         end if
 
          if ( use_c13 ) then
-            c13_veg_cf%psnsun_to_cpool(p)   = c13_psnsun(p) * laisun(p) * 12.011e-6_r8
-            c13_veg_cf%psnshade_to_cpool(p) = c13_psnsha(p) * laisha(p) * 12.011e-6_r8
+            if (.not. veg_pp%is_moss_bgc_overlay(p)) then
+               c13_veg_cf%psnsun_to_cpool(p)   = c13_psnsun(p) * laisun(p) * 12.011e-6_r8
+               c13_veg_cf%psnshade_to_cpool(p) = c13_psnsha(p) * laisha(p) * 12.011e-6_r8
+            end if
          endif
 
          if ( use_c14 ) then
-            c14_veg_cf%psnsun_to_cpool(p)   = c14_psnsun(p) * laisun(p) * 12.011e-6_r8
-            c14_veg_cf%psnshade_to_cpool(p) = c14_psnsha(p) * laisha(p) * 12.011e-6_r8
+            if (veg_pp%is_moss_bgc_overlay(p)) then
+               c14_veg_cf%psnsun_to_cpool(p) = psnsun_to_cpool(p) * cnstate_vars%rc14_atm_patch(p)
+               c14_veg_cf%psnshade_to_cpool(p) = 0._r8
+            else
+               c14_veg_cf%psnsun_to_cpool(p)   = c14_psnsun(p) * laisun(p) * 12.011e-6_r8
+               c14_veg_cf%psnshade_to_cpool(p) = c14_psnsha(p) * laisha(p) * 12.011e-6_r8
+            end if
          endif
 
          gpp(p) = psnsun_to_cpool(p) + psnshade_to_cpool(p)
@@ -1415,14 +1431,14 @@ contains
                   capillary_fraction = 0._r8
                   water_table_connectivity = 0._r8
                   use_vascular_root_profile = top_pp%peat_depth(col_pp%topounit(c)) > 0._r8 .and. &
-                       veg_pp%active(p) .and. ivt(p) /= noveg .and. veg_vp%nonvascular(ivt(p)) < 0.5_r8
+                       veg_pp%bgc_active(p) .and. ivt(p) /= noveg .and. veg_vp%nonvascular(ivt(p)) < 0.5_r8
                   use_moss_capillary_profile = use_moss_capillary_nutrients .and. &
                        top_pp%peat_depth(col_pp%topounit(c)) > 0._r8 .and. &
-                       veg_pp%active(p) .and. ivt(p) /= noveg .and. &
+                       veg_pp%bgc_active(p) .and. ivt(p) /= noveg .and. &
                        veg_vp%nonvascular(ivt(p)) >= 0.5_r8
 
                   if (top_pp%peat_depth(col_pp%topounit(c)) > 0._r8 .and. &
-                       veg_pp%active(p) .and. ivt(p) /= noveg) then
+                       veg_pp%bgc_active(p) .and. ivt(p) /= noveg) then
                      if (use_moss_capillary_profile) then
                         ! The ordinary nonvascular nutrient-access profile is
                         ! the peatland biophysical ROOTFR profile.  Capillary
@@ -1549,9 +1565,9 @@ contains
                      if (top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) then
                         col_plant_ndemand_vr(c,j) = 0._r8
                         do p = col_pp%pfti(c), col_pp%pftf(c)
-                           if (veg_pp%active(p) .and. ivt(p) /= noveg) then
+                           if (veg_pp%bgc_active(p) .and. ivt(p) /= noveg) then
                               col_plant_ndemand_vr(c,j) = col_plant_ndemand_vr(c,j) + &
-                                   plant_ndemand_vr_patch(p,j) * veg_pp%wtcol(p)
+                                   plant_ndemand_vr_patch(p,j) * veg_pp%bgc_wtcol(p)
                            end if
                         end do
                      end if
@@ -1572,18 +1588,18 @@ contains
               f = 0
               decompmicc(fc,:) = 0._r8
               do p = col_pp%pfti(c), col_pp%pftf(c)
-                 if (veg_pp%active(p).and. (veg_pp%itype(p) .ne. noveg)) then
+                 if (veg_pp%bgc_active(p).and. (veg_pp%itype(p) .ne. noveg)) then
                     f = f + 1
                     filter_pcomp(f) = p
                     ft_index_bigleaf(p) = ivt(p)
                     do j = 1,nlevdecomp
 
                        ! microbial decomposer biomass [gc/m3]
-                       decompmicc(fc,j) = decompmicc(fc,j) + decompmicc_patch_vr(ivt(p),j)*veg_pp%wtcol(p)
+                       decompmicc(fc,j) = decompmicc(fc,j) + decompmicc_patch_vr(ivt(p),j)*veg_pp%bgc_wtcol(p)
 
                        ! [gC/m2] fine root C in column =
                        !         fine root C in patch [gC/m2]  * fraction in layer [-] * [m2/m2] patch fraction
-                       veg_rootc_bigleaf(p,j) = frootc(p)*froot_prof(p,j)*veg_pp%wtcol(p)
+                       veg_rootc_bigleaf(p,j) = frootc(p)*froot_prof(p,j)*veg_pp%bgc_wtcol(p)
 
                     end do
                  end if
@@ -1711,7 +1727,7 @@ contains
               plant_nh4demand_vr_ptr => plant_nh4demand_vr_patch
               f = 0
               do p = pci, pcf
-                 if (veg_pp%active(p).and. (veg_pp%itype(p) .ne. noveg)) then
+                 if (veg_pp%bgc_active(p).and. (veg_pp%itype(p) .ne. noveg)) then
                     f = f + 1
                     filter_pcomp(f) = p
                  endif
@@ -1867,7 +1883,7 @@ contains
               vmax_p_ptr    => vmax_plant_p
               f = 0
               do p = pci, pcf
-                 if (veg_pp%active(p).and. (veg_pp%itype(p) .ne. noveg)) then
+                 if (veg_pp%bgc_active(p).and. (veg_pp%itype(p) .ne. noveg)) then
                     f = f + 1
                     filter_pcomp(f) = p
                  endif
@@ -2094,7 +2110,7 @@ contains
            p = filter_soilp(fp)
            c = veg_pp%column(p)
            if (top_pp%peat_depth(col_pp%topounit(c)) > 0._r8 .and. &
-                veg_pp%active(p) .and. ivt(p) /= noveg) then
+                veg_pp%bgc_active(p) .and. ivt(p) /= noveg) then
               sum1 = 0._r8
               !$acc loop vector reduction(+:sum1)
               do j = 1, nlevdecomp
@@ -2143,12 +2159,12 @@ contains
               end if
               if(.not.use_fates) then
                  do p = col_pp%pfti(c), col_pp%pftf(c)
-                    if (veg_pp%active(p).and. (veg_pp%itype(p) .ne. noveg)) then
+                    if (veg_pp%bgc_active(p).and. (veg_pp%itype(p) .ne. noveg)) then
 
                        ! Convert from /m2 of the column, to /m2 of the pft
-                       plant_nh4demand_vr_patch(p,j) = plant_nh4demand_vr_patch(p,j)/veg_pp%wtcol(p)
-                       plant_no3demand_vr_patch(p,j) = plant_no3demand_vr_patch(p,j)/veg_pp%wtcol(p)
-                       plant_pdemand_vr_patch(p,j)   = plant_pdemand_vr_patch(p,j)/veg_pp%wtcol(p)
+                       plant_nh4demand_vr_patch(p,j) = plant_nh4demand_vr_patch(p,j)/veg_pp%bgc_wtcol(p)
+                       plant_no3demand_vr_patch(p,j) = plant_no3demand_vr_patch(p,j)/veg_pp%bgc_wtcol(p)
+                       plant_pdemand_vr_patch(p,j)   = plant_pdemand_vr_patch(p,j)/veg_pp%bgc_wtcol(p)
 
                        smin_nh4_to_plant_patch(p) = smin_nh4_to_plant_patch(p) + &
                             plant_nh4demand_vr_patch(p,j) * fpg_nh4_vr(c,j)*dzsoi_decomp(j)
@@ -2244,7 +2260,7 @@ contains
            c = filter_soilc(fc)
            do p = col_pp%pfti(c), col_pp%pftf(c)
               pnup_pfrootc(p) =  0.0_r8
-              if (veg_pp%active(p).and. (veg_pp%itype(p) .ne. noveg)) then
+              if (veg_pp%bgc_active(p).and. (veg_pp%itype(p) .ne. noveg)) then
                  do j = 1, nlevdecomp
                     pnup_pfrootc(p) =  pnup_pfrootc(p) + &
                          plant_nh4demand_vr_patch(p,j) / max(frootc(p) * froot_prof(p,j)&
@@ -2430,9 +2446,9 @@ contains
          c = filter_soilc(fc)
          !$acc loop vector reduction(+:n_uptake_sum,p_uptake_sum)
          do p = col_pp%pfti(c), col_pp%pftf(c)
-            if (veg_pp%active(p) .and. (veg_pp%itype(p) .ne. noveg)) then
-               n_uptake_sum = n_uptake_sum + (smin_nh4_to_plant_patch(p)+smin_no3_to_plant_patch(p))*veg_pp%wtcol(p)
-               p_uptake_sum = p_uptake_sum + sminp_to_plant_patch(p)*veg_pp%wtcol(p)
+            if (veg_pp%bgc_active(p) .and. (veg_pp%itype(p) .ne. noveg)) then
+               n_uptake_sum = n_uptake_sum + (smin_nh4_to_plant_patch(p)+smin_no3_to_plant_patch(p))*veg_pp%bgc_wtcol(p)
+               p_uptake_sum = p_uptake_sum + sminp_to_plant_patch(p)*veg_pp%bgc_wtcol(p)
             end if
          end do
          plant_n_uptake_flux(c) = n_uptake_sum
@@ -2535,14 +2551,14 @@ contains
          c = filter_soilc(fc)
          !$acc loop vector reduction(+:n_uptake_sum,p_uptake_sum)
          do p = col_pp%pfti(c), col_pp%pftf(c)
-         if (veg_pp%active(p) .and. (veg_pp%itype(p) .ne. noveg)) then
+         if (veg_pp%bgc_active(p) .and. (veg_pp%itype(p) .ne. noveg)) then
             if (use_peatland_roots .and. nu_com == 'RD' .and. .not. use_fates .and. &
                  top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) then
-               n_uptake_sum = n_uptake_sum + sminn_to_plant_patch(p) * veg_pp%wtcol(p)
+               n_uptake_sum = n_uptake_sum + sminn_to_plant_patch(p) * veg_pp%bgc_wtcol(p)
             else
-               n_uptake_sum = n_uptake_sum + plant_ndemand(p) * fpg(c)*veg_pp%wtcol(p)
+               n_uptake_sum = n_uptake_sum + plant_ndemand(p) * fpg(c)*veg_pp%bgc_wtcol(p)
             end if
-            p_uptake_sum= p_uptake_sum + plant_pdemand(p) * fpg_p(c)*veg_pp%wtcol(p)
+            p_uptake_sum= p_uptake_sum + plant_pdemand(p) * fpg_p(c)*veg_pp%bgc_wtcol(p)
          end if
 
          end do
@@ -2574,10 +2590,10 @@ contains
           temp_sminp_to_plant(fc) = sminp_to_plant(c)
         end do
 
-        call p2c_1d_filter(bounds,num_soilc,filter_soilc, &
+        call p2c_bgc_1d_filter(bounds,num_soilc,filter_soilc, &
             sminn_to_npool(begp:endp), sminn_to_plant(begc:endc))
 
-        call p2c_1d_filter(bounds,num_soilc,filter_soilc, &
+        call p2c_bgc_1d_filter(bounds,num_soilc,filter_soilc, &
             sminp_to_ppool(begp:endp), sminp_to_plant(begc:endc) )
 
          !$acc parallel loop gang vector collapse(2) independent default(present)
@@ -2613,7 +2629,7 @@ contains
               temp_sminp_to_plant(fc) = sminp_to_plant(c)
           end do
 
-          call p2c_1d_filter(bounds,num_soilc,filter_soilc, &
+          call p2c_bgc_1d_filter(bounds,num_soilc,filter_soilc, &
             sminp_to_ppool(begp:endp), sminp_to_plant(begc:endc) )
 
           !$acc parallel loop gang independent default(present)
@@ -3636,7 +3652,10 @@ contains
   subroutine DistributeN_RD(num_soilp,filter_soilp,cnstate_vars,crop_vars)
      ! Routine called in Allocation Phase 3
      use pftvarcon   , only : npcropmin, grperc, grpnow
-     use elm_varctl  , only : carbon_only , carbonnitrogen_only ,carbonphosphorus_only!
+     use elm_varctl  , only : carbon_only, carbonnitrogen_only, carbonphosphorus_only, &
+                             use_moss_understory
+     use elm_varcon  , only : secspday
+     use timeinfoMod , only : dayspyr_mod
      use pftvarcon   , only : noveg
 
      !
@@ -3682,6 +3701,9 @@ contains
         c_allometry                  => cnstate_vars%c_allometry_patch       , & ! Output: [real(r8) (:)   ]  C allocation index (DIM)
         n_allometry                  => cnstate_vars%n_allometry_patch       , & ! Output: [real(r8) (:)   ]  N allocation index (DIM)
         downreg                      => cnstate_vars%downreg_patch           , & ! Output: [real(r8) (:)   ]  fractional reduction in GPP due to N limitation (DIM)
+        fpa                          => cnstate_vars%fpa_patch               , & ! Output: fraction of available C allocated
+        fpa_n                        => cnstate_vars%fpa_n_patch             , & ! Output: N-supported fraction before joint limitation
+        fpa_p                        => cnstate_vars%fpa_p_patch             , & ! Output: P-supported fraction before joint limitation
         annsum_npp                   => veg_cf%annsum_npp                    , & ! Input:  [real(r8) (:)   ]  annual sum of NPP, for wood allocation
         gpp                          => veg_cf%gpp_before_downreg            , & ! Output: [real(r8) (:)   ]  GPP flux before downregulation (gC/m2/s)
         availc                       => veg_cf%availc                        , & ! Output: [real(r8) (:)   ]  C flux available for allocation (gC/m2/s)
@@ -3711,6 +3733,7 @@ contains
         npool_to_grainn_storage      => veg_nf%npool_to_grainn_storage     , & ! Output: [real(r8) (:)   ]  allocation to grain N storage (gN/m2/s)
         retransn_to_npool            => veg_nf%retransn_to_npool           , & ! Output: [real(r8) (:)   ]  deployment of retranslocated N (gN/m2/s)
         sminn_to_npool               => veg_nf%sminn_to_npool              , & ! Output: [real(r8) (:)   ]  deployment of soil mineral N uptake (gN/m2/s)
+        supplement_to_plantn         => veg_nf%supplement_to_plantn        , &
         sminn_to_plant_patch         => veg_nf%sminn_to_plant              , & ! Input:  [real(r8) (:)   ]  realized patch N uptake (gN/m2/s)
 
         npool_to_leafn               => veg_nf%npool_to_leafn              , & ! Output: [real(r8) (:)   ]  allocation to leaf N (gN/m2/s)
@@ -3733,6 +3756,8 @@ contains
         ppool_to_grainp_storage      => veg_pf%ppool_to_grainp_storage     , & ! Output: [real(r8) (:)   ]  allocation to grain P storage (gP/m2/s)
         retransp_to_ppool            => veg_pf%retransp_to_ppool           , & ! Output: [real(r8) (:)   ]  deployment of retranslocated P (gP/m2/s)
         sminp_to_ppool               => veg_pf%sminp_to_ppool              , & ! Output: [real(r8) (:)   ]  deployment of soil mineral P uptake (gP/m2/s)
+        supplement_to_plantp         => veg_pf%supplement_to_plantp        , &
+        supplement_to_ppool_reserve   => veg_pf%supplement_to_ppool_reserve  , &
         ppool_to_leafp               => veg_pf%ppool_to_leafp              , & ! Output: [real(r8) (:)   ]  allocation to leaf P (gP/m2/s)
         ppool_to_leafp_storage       => veg_pf%ppool_to_leafp_storage      , & ! Output: [real(r8) (:)   ]  allocation to leaf P storage (gP/m2/s)
         ppool_to_frootp              => veg_pf%ppool_to_frootp             , & ! Output: [real(r8) (:)   ]  allocation to fine root P (gP/m2/s)
@@ -3853,6 +3878,24 @@ contains
             ! calculate the associated carbon allocation, and the excess
             ! carbon flux that must be accounted for through downregulation
 
+            ! Preserve the separate nutrient-supported C capacities before
+            ! joint CNP allocation reduces the nonlimiting nutrient flux.
+            ! When no C is available, there is no allocation to constrain.
+            fpa_n(p) = 1._r8
+            fpa_p(p) = 1._r8
+            if (availc(p) > 0._r8) then
+               if (.not. (carbon_only .or. carbonphosphorus_only)) then
+                  fpa_n(p) = min(1._r8, max(0._r8, &
+                       plant_nalloc(p) * c_allometry(p) / &
+                       max(n_allometry(p),1.e-20_r8) / availc(p)))
+               end if
+               if (.not. (carbon_only .or. carbonnitrogen_only)) then
+                  fpa_p(p) = min(1._r8, max(0._r8, &
+                       plant_palloc(p) * c_allometry(p) / &
+                       max(p_allometry(p),1.e-20_r8) / availc(p)))
+               end if
+            end if
+
             if( .not.carbonphosphorus_only .and. .not.carbonnitrogen_only .and. .not.carbon_only )then
                 if( plant_nalloc(p) * (c_allometry(p)/n_allometry(p)) < &
                     plant_palloc(p) * (c_allometry(p)/p_allometry(p)) )then
@@ -3886,6 +3929,11 @@ contains
                     sminp_to_ppool(p) = max(plant_palloc(p) - retransp_to_ppool(p), 0.0_r8)
                 end if
             endif
+
+            fpa(p) = 1._r8
+            if (availc(p) > 0._r8) then
+               fpa(p) = min(1._r8, max(0._r8, plant_calloc(p) / availc(p)))
+            end if
 
             excess_cflux(p) = availc(p) - plant_calloc(p)
 
@@ -4028,6 +4076,36 @@ contains
           ppool_to_deadcrootp_storage(p) = (nlc * f2 * f3 * (1._r8 - f4) / cpdw)* (1._r8 - fcur)
           ppool_to_grainp(p)             = (nlc * f5 / cpg) * fcur
           ppool_to_grainp_storage(p)     = (nlc * f5 / cpg) * (1._r8 -fcur)
+       end if
+
+       if (use_moss_understory) then
+          ! RD prescribes C:N:P allocation under supplemental modes. Make
+          ! the difference between that allocation and realized soil uptake
+          ! an explicit external nutrient source for the biological overlay.
+          supplement_to_plantn(p) = 0._r8
+          supplement_to_plantp(p) = 0._r8
+          supplement_to_ppool_reserve(p) = 0._r8
+          if (carbon_only .or. carbonphosphorus_only) then
+             supplement_to_plantn(p) = max(0._r8, plant_nalloc(p) - &
+                  sminn_to_npool(p) - retransn_to_npool(p))
+          end if
+          if (carbon_only .or. carbonnitrogen_only) then
+             supplement_to_plantp(p) = max(0._r8, plant_palloc(p) - &
+                  sminp_to_ppool(p) - retransp_to_ppool(p))
+             if (veg_vp%nstor(ivt) > 1.e-6_r8 .and. &
+                  top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) then
+                ! Unlimited P allocation bypasses the PPOOL resistance. Supply
+                ! the reserve gap over the nstor timescale, less any surplus of ordinary
+                ! uptake and growth supplementation already entering PPOOL.
+                supplement_to_ppool_reserve(p) = max(0._r8, &
+                     (rc_p - ppool(p)) / &
+                     (max(1._r8, veg_vp%nstor(ivt)) * dayspyr_mod * secspday) - &
+                     max(0._r8, sminp_to_ppool(p) + retransp_to_ppool(p) + &
+                          supplement_to_plantp(p) - plant_palloc(p)))
+                supplement_to_plantp(p) = supplement_to_plantp(p) + &
+                     supplement_to_ppool_reserve(p)
+             end if
+          end if
        end if
 
        ! Calculate the amount of carbon that needs to go into growth

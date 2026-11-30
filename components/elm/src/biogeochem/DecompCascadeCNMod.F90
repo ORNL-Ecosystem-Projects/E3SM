@@ -11,14 +11,14 @@ module DecompCascadeCNMod
   use shr_log_mod            , only : errMsg => shr_log_errMsg
   use elm_varpar             , only : nlevsoi, nlevgrnd, nlevdecomp, ndecomp_cascade_transitions, ndecomp_pools
   use elm_varpar             , only : i_met_lit, i_cel_lit, i_lig_lit, i_cwd
-  use elm_varpar             , only : i_bacteria, i_fungi, i_dom
-  use elm_varctl             , only : iulog, spinup_state, anoxia, use_lch4, use_vertsoilc
+  use elm_varpar             , only : i_bacteria, i_fungi, i_dom, i_moss_lit
+  use elm_varctl             , only : iulog, spinup_state, anoxia, use_lch4, use_vertsoilc, use_humhol
   use elm_varctl             , only : use_microbe_methane
   use elm_varcon             , only : zsoi, spval
   use decompMod              , only : bounds_type
   use abortutils             , only : endrun
   use SharedParamsMod        , only : ParamsShareInst, anoxia_wtsat, nlev_soildecomp_standard
-  use CNDecompCascadeConType , only : decomp_cascade_con
+  use CNDecompCascadeConType , only : decomp_cascade_con, spinup_factor_for_column
   use MicrobeDecompMod       , only : initMicrobeDecompCascade
   use MicrobeDecompMod       , only : getMicrobeDecompTimestepRates
   use MicrobeDecompMod       , only : MicrobeDecompParamsInst
@@ -27,6 +27,7 @@ module DecompCascadeCNMod
   use CanopyStateType        , only : canopystate_type
   use ch4Mod                 , only : ch4_type
   use ColumnType             , only : col_pp
+  use TopounitType           , only : top_pp
   use ColumnDataType         , only : col_es, col_cf
 
   use timeinfoMod
@@ -46,11 +47,13 @@ module DecompCascadeCNMod
      real(r8), pointer :: cn_s2_cn         => null() !C:N for SOM 2
      real(r8), pointer :: cn_s3_cn         => null() !C:N for SOM 3
      real(r8), pointer :: cn_s4_cn         => null() !C:N for SOM 4
+     real(r8), pointer :: cn_s_peat(:)     => null() ! peat-topounit C:N for SOM 1-4
 
      real(r8), pointer :: np_s1_new_cn     => null()     !C:P for SOM 1
      real(r8), pointer :: np_s2_new_cn     => null()     !C:P for SOM 2
      real(r8), pointer :: np_s3_new_cn     => null()     !C:P for SOM 3
      real(r8), pointer :: np_s4_new_cn     => null()     !C:P for SOM 4
+     real(r8), pointer :: np_s_new_peat(:) => null() ! peat-topounit N:P for SOM 1-4
 
      real(r8), pointer :: cp_s1_new_cn     => null()     !C:P for SOM 1
      real(r8), pointer :: cp_s2_new_cn     => null()     !C:P for SOM 2
@@ -70,6 +73,8 @@ module DecompCascadeCNMod
      real(r8), pointer  :: k_l1_cn         => null() !decomposition rate for litter 1
      real(r8), pointer  :: k_l2_cn         => null() !decomposition rate for litter 2
      real(r8), pointer  :: k_l3_cn         => null() !decomposition rate for litter 3
+     real(r8), pointer  :: k_l3_cn_peat    => null() !peat-topounit litter 3 rate
+     real(r8), pointer  :: k_moss_litter_cn => null() !moss litter rate at 25 C (day-1)
      real(r8), pointer  :: k_s1_cn         => null() !decomposition rate for SOM 1
      real(r8), pointer  :: k_s2_cn         => null() !decomposition rate for SOM 2
      real(r8), pointer  :: k_s3_cn         => null() !decomposition rate for SOM 3
@@ -82,6 +87,7 @@ module DecompCascadeCNMod
      integer , pointer :: nlitpools        => null() !3
      integer , pointer :: ncwdpools        => null() !1
      real(r8), pointer :: spinup_vector(:) => null() ! multipliers for soil decomp during accelerated spinup
+     real(r8), pointer :: spinup_vector_peat(:) => null() ! peat-topounit AD multipliers
 
 
   end type DecompCNParamsType
@@ -114,6 +120,7 @@ contains
      character(len=100) :: errCode = '-Error reading in parameters file:'
      logical            :: readv ! has variable been read in or not
      real(r8)           :: tempr ! temporary to read in constant
+     integer            :: i
      character(len=100) :: tString ! temp. var for reading
 
      !EOP
@@ -122,10 +129,12 @@ contains
      allocate(DecompCNParamsInst%cn_s2_cn    ); DecompCNParamsInst%cn_s2_cn    =spval
      allocate(DecompCNParamsInst%cn_s3_cn    ); DecompCNParamsInst%cn_s3_cn    =spval
      allocate(DecompCNParamsInst%cn_s4_cn    ); DecompCNParamsInst%cn_s4_cn    =spval
+     allocate(DecompCNParamsInst%cn_s_peat(4))
      allocate(DecompCNParamsInst%np_s1_new_cn); DecompCNParamsInst%np_s1_new_cn=spval
      allocate(DecompCNParamsInst%np_s2_new_cn); DecompCNParamsInst%np_s2_new_cn=spval
      allocate(DecompCNParamsInst%np_s3_new_cn); DecompCNParamsInst%np_s3_new_cn=spval
      allocate(DecompCNParamsInst%np_s4_new_cn); DecompCNParamsInst%np_s4_new_cn=spval
+     allocate(DecompCNParamsInst%np_s_new_peat(4))
      allocate(DecompCNParamsInst%cp_s1_new_cn); DecompCNParamsInst%cp_s1_new_cn=spval
      allocate(DecompCNParamsInst%cp_s2_new_cn); DecompCNParamsInst%cp_s2_new_cn=spval
      allocate(DecompCNParamsInst%cp_s3_new_cn); DecompCNParamsInst%cp_s3_new_cn=spval
@@ -141,6 +150,8 @@ contains
      allocate(DecompCNParamsInst%k_l1_cn     ); DecompCNParamsInst%k_l1_cn     =spval
      allocate(DecompCNParamsInst%k_l2_cn     ); DecompCNParamsInst%k_l2_cn     =spval
      allocate(DecompCNParamsInst%k_l3_cn     ); DecompCNParamsInst%k_l3_cn     =spval
+     allocate(DecompCNParamsInst%k_l3_cn_peat); DecompCNParamsInst%k_l3_cn_peat=spval
+     allocate(DecompCNParamsInst%k_moss_litter_cn); DecompCNParamsInst%k_moss_litter_cn=spval
      allocate(DecompCNParamsInst%k_s1_cn     ); DecompCNParamsInst%k_s1_cn     =spval
      allocate(DecompCNParamsInst%k_s2_cn     ); DecompCNParamsInst%k_s2_cn     =spval
      allocate(DecompCNParamsInst%k_s3_cn     ); DecompCNParamsInst%k_s3_cn     =spval
@@ -154,6 +165,7 @@ contains
      ! These are not read off of netcdf file
      allocate(DecompCNParamsInst%spinup_vector(DecompCNParamsInst%nsompools+DecompCNParamsInst%nlitpools+ &
          DecompCNParamsInst%ncwdpools))
+     allocate(DecompCNParamsInst%spinup_vector_peat(size(DecompCNParamsInst%spinup_vector)))
      !DecompCNParamsInst%spinup_vector(:) = (/ 1.0_r8, 1.0_r8, 5.0_r8, 70.0_r8 /)
      !These will be set below
 
@@ -249,6 +261,38 @@ contains
      if ( .not. readv ) call endrun(msg=trim(errCode)//trim(tString)//errMsg(__FILE__, __LINE__))
      DecompCNParamsInst%k_l3_cn=tempr
 
+     if (use_microbe_methane) then
+        tString='k_moss_litter'
+        call ncd_io(trim(tString),tempr, 'read', ncid, readvar=readv, posNOTonfile=.true.)
+        if (readv) then
+           DecompCNParamsInst%k_moss_litter_cn=tempr
+        else
+           DecompCNParamsInst%k_moss_litter_cn=1._r8/(3._r8*365._r8)
+        end if
+        if (DecompCNParamsInst%k_moss_litter_cn <= 0._r8) &
+             call endrun(msg='k_moss_litter must be positive'//errMsg(__FILE__, __LINE__))
+     end if
+
+     DecompCNParamsInst%cn_s_peat = (/DecompCNParamsInst%cn_s1_cn, DecompCNParamsInst%cn_s2_cn, &
+          DecompCNParamsInst%cn_s3_cn, DecompCNParamsInst%cn_s4_cn/)
+     DecompCNParamsInst%np_s_new_peat = (/DecompCNParamsInst%np_s1_new_cn, &
+          DecompCNParamsInst%np_s2_new_cn, DecompCNParamsInst%np_s3_new_cn, &
+          DecompCNParamsInst%np_s4_new_cn/)
+     DecompCNParamsInst%k_l3_cn_peat = DecompCNParamsInst%k_l3_cn
+     if (use_humhol) then
+        do i = 1, 4
+           write(tString,'("cn_s",i1,"_peat")') i
+           call ncd_io(trim(tString),tempr, 'read', ncid, readvar=readv, posNOTonfile=.true.)
+           if (readv) DecompCNParamsInst%cn_s_peat(i) = tempr
+           write(tString,'("np_s",i1,"_new_peat")') i
+           call ncd_io(trim(tString),tempr, 'read', ncid, readvar=readv, posNOTonfile=.true.)
+           if (readv) DecompCNParamsInst%np_s_new_peat(i) = tempr
+        end do
+        tString='k_l3_peat'
+        call ncd_io(trim(tString),tempr, 'read', ncid, readvar=readv, posNOTonfile=.true.)
+        if (readv) DecompCNParamsInst%k_l3_cn_peat = tempr
+     end if
+
      tString='k_s1'
      call ncd_io(trim(tString),tempr, 'read', ncid, readvar=readv)
      if ( .not. readv ) call endrun(msg=trim(errCode)//trim(tString)//errMsg(__FILE__, __LINE__))
@@ -292,6 +336,9 @@ contains
      DecompCNParamsInst%spinup_vector(6) = max(1.0_r8, 1.0_r8 / (DecompCNParamsInst%k_s3_cn * 365.0_r8))
      DecompCNParamsInst%spinup_vector(7) = max(1.0_r8, 1.0_r8 / (DecompCNParamsInst%k_s4_cn * 365.0_r8))
      DecompCNParamsInst%spinup_vector(8) = max(1.0_r8, 0.5_r8 * 1.0_r8 / (DecompCNParamsInst%k_frag_cn * 365.0_r8))
+     DecompCNParamsInst%spinup_vector_peat(:) = DecompCNParamsInst%spinup_vector(:)
+     DecompCNParamsInst%spinup_vector_peat(3) = &
+          max(1.0_r8, 1.0_r8 / (DecompCNParamsInst%k_l3_cn_peat * 365.0_r8))
 
    end subroutine readDecompCNParams
 
@@ -398,7 +445,11 @@ contains
       if (use_microbe_methane) then
          call initMicrobeDecompCascade(bounds, cnstate_vars, cn_s1, cn_s2, cn_s3, cn_s4, &
               cn_s1*np_s1_new, cn_s2*np_s2_new, cn_s3*np_s3_new, cn_s4*np_s4_new, &
-              cwd_fcel, cwd_flig, DecompCNParamsInst%spinup_vector)
+              cwd_fcel, cwd_flig, DecompCNParamsInst%spinup_vector, &
+              DecompCNParamsInst%cn_s_peat, &
+              DecompCNParamsInst%cn_s_peat * DecompCNParamsInst%np_s_new_peat, &
+              DecompCNParamsInst%spinup_vector_peat, &
+              max(1._r8, 1._r8/(DecompCNParamsInst%k_moss_litter_cn*365._r8)))
          return
       end if
 
@@ -632,7 +683,24 @@ contains
 
     end associate
 
+    call init_peat_cascade_properties()
+
    end subroutine init_decompcascade_cn
+
+   subroutine init_peat_cascade_properties()
+     integer :: i, pool
+
+     decomp_cascade_con%initial_cn_ratio_peat(:) = decomp_cascade_con%initial_cn_ratio(:)
+     decomp_cascade_con%initial_cp_ratio_peat(:) = decomp_cascade_con%initial_cp_ratio(:)
+     decomp_cascade_con%spinup_factor_peat(:) = decomp_cascade_con%spinup_factor(:)
+     do i = 1, 4
+        pool = i + 4
+        decomp_cascade_con%initial_cn_ratio_peat(pool) = DecompCNParamsInst%cn_s_peat(i)
+        decomp_cascade_con%initial_cp_ratio_peat(pool) = &
+             DecompCNParamsInst%cn_s_peat(i) * DecompCNParamsInst%np_s_new_peat(i)
+     end do
+     decomp_cascade_con%spinup_factor_peat(i_lig_lit) = DecompCNParamsInst%spinup_vector_peat(3)
+   end subroutine init_peat_cascade_properties
 
    !-----------------------------------------------------------------------
    subroutine decomp_rate_constants_cn(bounds, &
@@ -672,6 +740,8 @@ contains
      real(r8):: k_l1                         ! decomposition rate constant litter 1
      real(r8):: k_l2                         ! decomposition rate constant litter 2
      real(r8):: k_l3                         ! decomposition rate constant litter 3
+     real(r8):: k_moss_litter                ! decomposition rate constant for moss litter
+     real(r8):: k_l3_col(bounds%begc:bounds%endc) ! column-specific litter 3 rate
      real(r8):: k_s1                         ! decomposition rate constant SOM 1
      real(r8):: k_s2                         ! decomposition rate constant SOM 2
      real(r8):: k_s3                         ! decomposition rate constant SOM 3
@@ -698,11 +768,11 @@ contains
      integer :: i_soil3
      integer :: i_soil4
      integer :: c, fc, j, k, l
-     real(r8):: Q10                          ! temperature dependence
+     real(r8):: Q10_col(bounds%begc:bounds%endc) ! temperature dependence by column
      real(r8):: froz_q10                     ! separate q10 for frozen soil respiration rates.  default to same as above zero rates
-     real(r8):: decomp_depth_efolding        ! (meters) e-folding depth for reduction in decomposition [
+     real(r8):: decomp_depth_efolding_col(bounds%begc:bounds%endc) ! e-folding depth (m)
      real(r8):: depth_scalar(bounds%begc:bounds%endc,1:nlevdecomp)
-     real(r8) :: mino2lim                    ! minimum anaerobic decomposition rate as a
+     real(r8) :: mino2lim_col(bounds%begc:bounds%endc) ! minimum anaerobic decomposition rate
      real(r8) :: som2_t_scalar                ! microbial-cascade SOM2 temperature response
      real(r8) :: som3_t_scalar                ! microbial-cascade SOM3 temperature response
      real(r8) :: som4_t_scalar                ! microbial-cascade SOM4 temperature response
@@ -730,7 +800,17 @@ contains
           decomp_k_pools => decomp_cascade_con%decomp_k_pools  & !(0: ndecomp_pools)    ! pflotran (0 for atm. co2)
           )
 
-       mino2lim = ParamsShareInst%mino2lim
+       do fc = 1, num_soilc
+          c = filter_soilc(fc)
+          Q10_col(c) = ParamsShareInst%Q10_hr
+          mino2lim_col(c) = ParamsShareInst%mino2lim
+          decomp_depth_efolding_col(c) = ParamsShareInst%decomp_depth_efolding
+          if (use_humhol .and. top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) then
+             Q10_col(c) = ParamsShareInst%Q10_hr_peat
+             mino2lim_col(c) = ParamsShareInst%mino2lim_peat
+             decomp_depth_efolding_col(c) = ParamsShareInst%decomp_depth_efolding_peat
+          end if
+       end do
 
        ! set time steps
        dt = dtime_mod
@@ -746,6 +826,7 @@ contains
        k_l1=DecompCNParamsInst%k_l1_cn
        k_l2=DecompCNParamsInst%k_l2_cn
        k_l3=DecompCNParamsInst%k_l3_cn
+       if (use_microbe_methane) k_moss_litter=DecompCNParamsInst%k_moss_litter_cn
 
        k_s1=DecompCNParamsInst%k_s1_cn
        k_s2=DecompCNParamsInst%k_s2_cn
@@ -758,6 +839,13 @@ contains
        k_l1 = 1.0_r8-exp(-k_l1*dtd)
        k_l2 = 1.0_r8-exp(-k_l2*dtd)
        k_l3 = 1.0_r8-exp(-k_l3*dtd)
+       if (use_microbe_methane) k_moss_litter = 1._r8-exp(-k_moss_litter*dtd)
+       do fc = 1, num_soilc
+          c = filter_soilc(fc)
+          k_l3_col(c) = k_l3
+          if (use_humhol .and. top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) &
+               k_l3_col(c) = 1._r8-exp(-DecompCNParamsInst%k_l3_cn_peat*dtd)
+       end do
 
        k_s1 = 1.0_r8-exp(-k_s1*dtd)
        k_s2 = 1.0_r8-exp(-k_s2*dtd)
@@ -776,13 +864,8 @@ contains
           end do
        end if
        minpsi=DecompCNParamsInst%minpsi_cn
-       Q10 = ParamsShareInst%Q10_hr
        ! set "froz_q10" parameter
        froz_q10  = ParamsShareInst%froz_q10
-       if (use_vertsoilc) then
-          ! Set "decomp_depth_efolding" parameter
-          decomp_depth_efolding = ParamsShareInst%decomp_depth_efolding
-       end if
 
        i_litr1 = 1
        i_litr2 = 2
@@ -802,6 +885,7 @@ contains
        decomp_k_pools(i_soil3) = k_s3 / dt
        decomp_k_pools(i_soil4) = k_s4 / dt
        if (use_microbe_methane) then
+          decomp_k_pools(i_moss_lit) = k_moss_litter / dt
           if (num_soilc > 0) then
              c = filter_soilc(1)
              decomp_k_pools(i_bacteria) = k_bacteria_col(c) / dt
@@ -822,6 +906,15 @@ contains
           k_l1 = k_l1 * DecompCNParamsInst%spinup_vector(1)
           k_l2 = k_l2 * DecompCNParamsInst%spinup_vector(2)
           k_l3 = k_l3 * DecompCNParamsInst%spinup_vector(3)
+          if (use_microbe_methane) k_moss_litter = k_moss_litter * &
+               decomp_cascade_con%spinup_factor(i_moss_lit)
+          do fc = 1, num_soilc
+             c = filter_soilc(fc)
+             k_l3_col(c) = k_l3_col(c) * &
+                  merge(DecompCNParamsInst%spinup_vector_peat(3), &
+                  DecompCNParamsInst%spinup_vector(3), &
+                  use_humhol .and. top_pp%peat_depth(col_pp%topounit(c)) > 0._r8)
+          end do
           k_s1 = k_s1 * DecompCNParamsInst%spinup_vector(4)
           k_s2 = k_s2 * DecompCNParamsInst%spinup_vector(5)
           k_s3 = k_s3 * DecompCNParamsInst%spinup_vector(6)
@@ -874,10 +967,10 @@ contains
                 !! t_scalar(c,1)=t_scalar(c,1) + (1.5**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))*fr(c,j)
                 if (t_soisno(c,j) >= SHR_CONST_TKFRZ) then
                    t_scalar(c,1)=t_scalar(c,1) + &
-                        (Q10**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))*fr(c,j)
+                        (Q10_col(c)**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))*fr(c,j)
                 else
                    t_scalar(c,1)=t_scalar(c,1) + &
-                        (Q10**(-25._r8/10._r8))*(froz_q10**((t_soisno(c,j)-SHR_CONST_TKFRZ)/10._r8))*fr(c,j)
+                        (Q10_col(c)**(-25._r8/10._r8))*(froz_q10**((t_soisno(c,j)-SHR_CONST_TKFRZ)/10._r8))*fr(c,j)
                 endif
              end do
           end do
@@ -926,11 +1019,11 @@ contains
                       if (j==1) o_scalar(c,:) = 0._r8
 
                       if (.not. anoxia_wtsat) then
-                         o_scalar(c,1) = o_scalar(c,1) + fr(c,j) * max(o2stress_unsat(c,j), mino2lim)
+                         o_scalar(c,1) = o_scalar(c,1) + fr(c,j) * max(o2stress_unsat(c,j), mino2lim_col(c))
                       else
                          o_scalar(c,1) = o_scalar(c,1) + fr(c,j) * &
-                              (max(o2stress_unsat(c,j), mino2lim)*(1._r8 - finundated(c)) + &
-                              max(o2stress_sat(c,j), mino2lim)*finundated(c) )
+                              (max(o2stress_unsat(c,j), mino2lim_col(c))*(1._r8 - finundated(c)) + &
+                              max(o2stress_sat(c,j), mino2lim_col(c))*finundated(c) )
                       end if
                    end do
                 end do
@@ -960,9 +1053,9 @@ contains
                 !! use separate (possibly equal) t funcs above and below freezing point
                 !! t_scalar(c,j)= (1.5**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))
                 if (t_soisno(c,j) >= SHR_CONST_TKFRZ) then
-                   t_scalar(c,j)= (Q10**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))
+                   t_scalar(c,j)= (Q10_col(c)**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))
                 else
-                   t_scalar(c,j)= (Q10**(-25._r8/10._r8))*(froz_q10**((t_soisno(c,j)-SHR_CONST_TKFRZ)/10._r8))
+                   t_scalar(c,j)= (Q10_col(c)**(-25._r8/10._r8))*(froz_q10**((t_soisno(c,j)-SHR_CONST_TKFRZ)/10._r8))
                 endif
              end do
           end do
@@ -1007,10 +1100,10 @@ contains
                    c = filter_soilc(fc)
 
                    if (.not. anoxia_wtsat) then
-                      o_scalar(c,j) = max(o2stress_unsat(c,j), mino2lim)
+                      o_scalar(c,j) = max(o2stress_unsat(c,j), mino2lim_col(c))
                    else
-                      o_scalar(c,j) = max(o2stress_unsat(c,j), mino2lim) * (1._r8 - finundated(c)) + &
-                           max(o2stress_sat(c,j), mino2lim) * finundated(c)
+                      o_scalar(c,j) = max(o2stress_unsat(c,j), mino2lim_col(c)) * (1._r8 - finundated(c)) + &
+                           max(o2stress_sat(c,j), mino2lim_col(c)) * finundated(c)
                    end if
                 end do
              end do
@@ -1027,7 +1120,7 @@ contains
           do j = 1, nlevdecomp
              do fc = 1,num_soilc
                 c = filter_soilc(fc)
-                depth_scalar(c,j) = exp(-zsoi(j)/decomp_depth_efolding)
+                depth_scalar(c,j) = exp(-zsoi(j)/decomp_depth_efolding_col(c))
              end do
           end do
        end if
@@ -1054,13 +1147,15 @@ contains
                 c = filter_soilc(fc)
                 decomp_k(c,j,i_litr1) = k_l1 * t_scalar(c,j) * w_scalar(c,j) * depth_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_litr2) = k_l2 * t_scalar(c,j) * w_scalar(c,j) * depth_scalar(c,j) * o_scalar(c,j) / dt
-                decomp_k(c,j,i_litr3) = k_l3 * t_scalar(c,j) * w_scalar(c,j) * depth_scalar(c,j) * o_scalar(c,j) / dt
+                decomp_k(c,j,i_litr3) = k_l3_col(c) * t_scalar(c,j) * w_scalar(c,j) * depth_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_soil1) = k_s1 * t_scalar(c,j) * w_scalar(c,j) * depth_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_soil2) = k_s2 * t_scalar(c,j) * w_scalar(c,j) * depth_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_soil3) = k_s3 * t_scalar(c,j) * w_scalar(c,j) * depth_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_soil4) = k_s4 * t_scalar(c,j) * w_scalar(c,j) * depth_scalar(c,j) * o_scalar(c,j) / dt
 
                 if (use_microbe_methane) then
+                   decomp_k(c,j,i_moss_lit) = k_moss_litter * t_scalar(c,j) * w_scalar(c,j) * &
+                        depth_scalar(c,j) * o_scalar(c,j) / dt
                    som2_t_scalar = MicrobeDecompParamsInst%microbe_som2_q10 ** &
                         ((t_soisno(c,j) - (SHR_CONST_TKFRZ + 25._r8)) / 10._r8)
                    som3_t_scalar = MicrobeDecompParamsInst%microbe_som3_q10 ** &
@@ -1098,12 +1193,14 @@ contains
                 c = filter_soilc(fc)
                 decomp_k(c,j,i_litr1) = k_l1 * t_scalar(c,j) * w_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_litr2) = k_l2 * t_scalar(c,j) * w_scalar(c,j) * o_scalar(c,j) / dt
-                decomp_k(c,j,i_litr3) = k_l3 * t_scalar(c,j) * w_scalar(c,j) * o_scalar(c,j) / dt
+                decomp_k(c,j,i_litr3) = k_l3_col(c) * t_scalar(c,j) * w_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_soil1) = k_s1 * t_scalar(c,j) * w_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_soil2) = k_s2 * t_scalar(c,j) * w_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_soil3) = k_s3 * t_scalar(c,j) * w_scalar(c,j) * o_scalar(c,j) / dt
                 decomp_k(c,j,i_soil4) = k_s4 * t_scalar(c,j) * w_scalar(c,j) * o_scalar(c,j) / dt
                 if (use_microbe_methane) then
+                   decomp_k(c,j,i_moss_lit) = k_moss_litter * t_scalar(c,j) * w_scalar(c,j) * &
+                        o_scalar(c,j) / dt
                    som2_t_scalar = MicrobeDecompParamsInst%microbe_som2_q10 ** &
                         ((t_soisno(c,j) - (SHR_CONST_TKFRZ + 25._r8)) / 10._r8)
                    som3_t_scalar = MicrobeDecompParamsInst%microbe_som3_q10 ** &
@@ -1145,8 +1242,12 @@ contains
                / cnstate_vars%scalaravg_col(c,j)
              if ( decomp_cascade_con%spinup_factor(i_litr2) > 1._r8) decomp_k(c,j,i_litr2) = decomp_k(c,j,i_litr2)  &
                / cnstate_vars%scalaravg_col(c,j)
-             if ( decomp_cascade_con%spinup_factor(i_litr3) > 1._r8) decomp_k(c,j,i_litr3) = decomp_k(c,j,i_litr3)  &
+             if ( spinup_factor_for_column(c,i_litr3) > 1._r8) decomp_k(c,j,i_litr3) = decomp_k(c,j,i_litr3)  &
                   / cnstate_vars%scalaravg_col(c,j)
+             if (use_microbe_methane) then
+                if (decomp_cascade_con%spinup_factor(i_moss_lit) > 1._r8) &
+                     decomp_k(c,j,i_moss_lit) = decomp_k(c,j,i_moss_lit) / cnstate_vars%scalaravg_col(c,j)
+             end if
              if ( decomp_cascade_con%spinup_factor(i_cwd)   > 1._r8) decomp_k(c,j,i_cwd)   = decomp_k(c,j,i_cwd)    &
                    / cnstate_vars%scalaravg_col(c,j)
              if ( decomp_cascade_con%spinup_factor(i_soil1) > 1._r8) decomp_k(c,j,i_soil1) = decomp_k(c,j,i_soil1)  &

@@ -338,7 +338,7 @@ contains
 
     associate(                                                                              &
          ivt                                 =>    veg_pp%itype                            , & ! Input:  [integer  (:)   ]  pft vegetation type
-         wtcol                               =>    veg_pp%wtcol                            , & ! Input:  [real(r8) (:)   ]  pft weight relative to column (0-1)
+         wtcol                               =>    veg_pp%bgc_wtcol                            , & ! Input:  [real(r8) (:)   ]  pft weight relative to column (0-1)
 
          lf_flab                             =>    veg_vp%lf_flab                          , & ! Input:  [real(r8) (:)   ]  leaf litter labile fraction
          lf_fcel                             =>    veg_vp%lf_fcel                          , & ! Input:  [real(r8) (:)   ]  leaf litter cellulose fraction
@@ -442,7 +442,7 @@ contains
                if (pi <=  col_pp%npfts(c)) then
                   p = col_pp%pfti(c) + pi - 1
 
-                  if (veg_pp%active(p)) then
+                  if (veg_pp%bgc_active(p)) then
 
                      ! leaf gap mortality carbon fluxes
                      gap_mortality_c_to_litr_met_c(c,j) = gap_mortality_c_to_litr_met_c(c,j) + &

@@ -20,7 +20,8 @@ module SoilLittDecompMod
   use MicrobeDecompMod       , only : MicrobeDecompParamsInst
   use NitrifDenitrifMod    , only : nitrif_denitrif
   use VerticalProfileMod     , only : decomp_vertprofiles
-  use CNDecompCascadeConType , only : decomp_cascade_con
+  use CNDecompCascadeConType , only : decomp_cascade_con, &
+       initial_cn_ratio_for_column, initial_cp_ratio_for_column
   use CNStateType            , only : cnstate_type
   !!  add phosphorus  -X. YANG
   use elm_varctl             , only : nu_com
@@ -240,7 +241,7 @@ contains
             do j = 1,nlevdecomp
                do fc = 1,num_soilc
                   c = filter_soilc(fc)
-                  cn_decomp_pools(c,j,l) = initial_cn_ratio(l)
+                  cn_decomp_pools(c,j,l) = initial_cn_ratio_for_column(c,l)
                end do
             end do
          end if
@@ -261,14 +262,14 @@ contains
             do j = 1,nlevdecomp
                do fc = 1,num_soilc
                   c = filter_soilc(fc)
-                  cp_decomp_pools(c,j,l) = initial_cp_ratio(l)
+                  cp_decomp_pools(c,j,l) = initial_cp_ratio_for_column(c,l)
                end do
             end do
          end if
          do j = 1,nlevdecomp
             do fc = 1,num_soilc
                c = filter_soilc(fc)
-               cp_decomp_pools_new(c,j,l) = initial_cp_ratio(l)
+               cp_decomp_pools_new(c,j,l) = initial_cp_ratio_for_column(c,l)
             end do
          end do
       end do

@@ -578,6 +578,7 @@ contains
     use DecompCascadeCNMod  , only : init_decompcascade_cn
     use CNDecompCascadeContype, only : init_decomp_cascade_constants
     use VegetationPropertiesType        , only : veg_vp
+    use VegStructUpdateMod              , only : SyncMossUnderstoryLai
     use SoilorderConType      , only : soilorderconInit
     use LakeCon               , only : LakeConInit
     use SatellitePhenologyMod , only : SatellitePhenologyInit, readAnnualVegetation
@@ -995,6 +996,14 @@ contains
     ! initial conditions. Initialize only a missing prognostic moss-water
     ! state so its mass is consistent with the live moss biomass.
     call InitializePrognosticMossWater(bounds_proc)
+
+    ! A continued run must restore the derived moss LAI on vascular hosts
+    ! before its first canopy and soil-hydrology step. VegStructUpdate does
+    ! not run until the next radiation step.
+    if (nsrest == nsrContinue .or. nsrest == nsrBranch) then
+       call SyncMossUnderstoryLai( &
+            [(p, p = bounds_proc%begp, bounds_proc%endp)], canopystate_vars)
+    end if
 
     ! ------------------------------------------------------------------------
     ! Initialize nitrogen deposition

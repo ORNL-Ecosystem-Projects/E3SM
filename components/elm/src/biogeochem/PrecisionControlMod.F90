@@ -41,7 +41,7 @@ contains
     use elm_varpar , only : nlevdecomp_full, crop_prog
     use pftvarcon  , only : iscft
     use tracer_varcon          , only : is_active_betr_bgc
-    use CNDecompCascadeConType , only : decomp_cascade_con
+    use CNDecompCascadeConType , only : decomp_cascade_con, initial_cn_ratio_for_column
     !
     ! !ARGUMENTS:
     integer                  , intent(in)    :: num_soilc       ! number of soil columns in filter
@@ -664,11 +664,14 @@ contains
                   cn_eca = 0.0_r8
                   do l = 1,ndecomp_pools
                      if ( col_cs%decomp_cpools_vr(c,j,l) > 0.0_r8 ) then
-                          if(abs(col_cs%decomp_cpools_vr(c,j,l) / col_ns%decomp_npools_vr(c,j,l) - initial_cn_ratio(l) ) > 1.0e-3_r8 &
+                          if(abs(col_cs%decomp_cpools_vr(c,j,l) / col_ns%decomp_npools_vr(c,j,l) - &
+                               initial_cn_ratio_for_column(c,l)) > 1.0e-3_r8 &
                           .and. (.not. floating_cn_ratio_decomp_pools(l)) ) then
-                        cn_eca = cn_eca - ( col_cs%decomp_cpools_vr(c,j,l) / initial_cn_ratio(l) - col_ns%decomp_npools_vr(c,j,l) )
+                        cn_eca = cn_eca - ( col_cs%decomp_cpools_vr(c,j,l) / &
+                             initial_cn_ratio_for_column(c,l) - col_ns%decomp_npools_vr(c,j,l) )
 
-                          col_ns%decomp_npools_vr(c,j,l) = col_cs%decomp_cpools_vr(c,j,l) / initial_cn_ratio(l)
+                          col_ns%decomp_npools_vr(c,j,l) = col_cs%decomp_cpools_vr(c,j,l) / &
+                               initial_cn_ratio_for_column(c,l)
                      end if
                    end if
                   end do

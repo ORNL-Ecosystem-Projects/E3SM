@@ -28,6 +28,7 @@ module subgridAveMod
   !
   ! !PUBLIC MEMBER FUNCTIONS:
   public :: p2c   ! Perform an average pfts to columns
+  public :: p2c_bgc_1d_filter ! Add overlapping vegetation BGC fluxes or stocks to columns
   public :: p2l   ! Perform an average pfts to landunits
   public :: p2g   ! Perform an average pfts to gridcells
   public :: c2l   ! Perform an average columns to landunits
@@ -391,6 +392,33 @@ contains
     end do
 
   end subroutine p2c_1d_filter
+
+  !-----------------------------------------------------------------------
+  subroutine p2c_bgc_1d_filter(bounds, numfc, filterc, pftarr, colarr)
+    ! Biological patches may overlap the physical surface. Sum per-patch
+    ! quantities per column area without normalizing their combined weights.
+    type(bounds_type), intent(in) :: bounds
+    integer, intent(in) :: numfc
+    integer, intent(in) :: filterc(numfc)
+    real(r8), intent(in) :: pftarr(bounds%begp:)
+    real(r8), intent(out) :: colarr(bounds%begc:)
+    integer :: fc, c, p
+    real(r8) :: sum_patch
+
+    !$acc parallel loop independent gang worker private(c,sum_patch) &
+    !$acc default(present) create(sum_patch)
+    do fc = 1, numfc
+       c = filterc(fc)
+       sum_patch = 0._r8
+       !$acc loop vector reduction(+:sum_patch)
+       do p = col_pp%pfti(c), col_pp%pftf(c)
+          if (veg_pp%bgc_active(p)) then
+             sum_patch = sum_patch + pftarr(p) * veg_pp%bgc_wtcol(p)
+          end if
+       end do
+       colarr(c) = sum_patch
+    end do
+  end subroutine p2c_bgc_1d_filter
 
   !-----------------------------------------------------------------------
   subroutine p2c_2d_filter (lev, numfc, filterc, pftarr, colarr)

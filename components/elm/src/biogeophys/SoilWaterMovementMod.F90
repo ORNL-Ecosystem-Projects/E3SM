@@ -268,8 +268,12 @@ contains
     !
     ! !USES:
       !$acc routine seq
-    use elm_varctl           , only : use_var_soil_thick, use_humhol, use_peatland_roots, iulog
-    use SharedParamsMod      , only : soil_ice_impedance_exponent
+    use elm_varctl           , only : use_var_soil_thick, use_humhol, use_peatland_roots, &
+         use_jules_peat_hydraulics, iulog
+    use SharedParamsMod      , only : soil_ice_impedance_exponent, peat_partial_ice_liquid_kmax, &
+         peat_connected_pore_fraction_max, peat_connected_pore_density_cutoff, &
+         peat_connected_pore_radius_ratio, peat_connected_pore_infiltration_scale, &
+         peat_hydraulic_bulk_density_min
     use shr_kind_mod         , only : r8 => shr_kind_r8
     use shr_const_mod        , only : SHR_CONST_TKFRZ, SHR_CONST_LATICE, SHR_CONST_G
     use decompMod            , only : bounds_type
@@ -370,6 +374,11 @@ contains
     real(r8) :: soilwater_expected_delta
     real(r8) :: soilwater_resid_with_qcharge
     real(r8) :: soilwater_qcharge_storage_delta
+    real(r8) :: connected_open, partial_ice_hk
+    real(r8) :: connected_pore_fraction, connected_pore_weight, connected_pore_share
+    real(r8) :: connected_pore_activation, connected_pore_bottleneck
+    real(r8) :: connected_pore_capacity
+    integer  :: connected_pore_target(bounds%begc:bounds%endc)
     real(r8) :: soilwater_root_sink(bounds%begc:bounds%endc)
     logical  :: soilwater_aquifer_layer_active(bounds%begc:bounds%endc)
     logical  :: used_explicit_fallback
@@ -398,6 +407,7 @@ contains
          smpmin            =>    soilstate_vars%smpmin_col          , & ! Input:  [real(r8) (:)   ]  restriction for min of soil potential (mm)
          watsat            =>    soilstate_vars%watsat_col          , & ! Input:  [real(r8) (:,:) ]  volumetric soil water at saturation (porosity)
          hksat             =>    soilstate_vars%hksat_col           , & ! Input:  [real(r8) (:,:) ]  hydraulic conductivity at saturation (mm H2O /s)
+         bulk_density      =>    soilstate_vars%bd_col              , & ! Input: dry peat bulk density (kg/m3)
          bsw               =>    soilstate_vars%bsw_col             , & ! Input:  [real(r8) (:,:) ]  Clapp and Hornberger "b"
          sucsat            =>    soilstate_vars%sucsat_col          , & ! Input:  [real(r8) (:,:) ]  minimum soil suction (mm)
          eff_porosity      =>    soilstate_vars%eff_porosity_col    , & ! Input:  [real(r8) (:,:) ]  effective porosity = porosity - vol_ice
@@ -413,6 +423,8 @@ contains
          qflx_infl         =>    col_wf%qflx_infl       , & ! Input:  [real(r8) (:)   ]  infiltration (mm H2O /s)
          qflx_rootsoi_col  =>    col_wf%qflx_rootsoi    , & ! Input: [real(r8) (:,:) ]  vegetation/soil water exchange (mm H2O/s) (+ = to atm)
          qflx_adv          =>    col_wf%qflx_adv        , & ! Output: [real(r8) (:,:) ] interface water flux [mm H2O/s] (+ downward)
+         qflx_adv_hist     =>    col_wf%qflx_adv_upper_hist , & ! Output: upper-face interface flux by layer [mm H2O/s]
+         connected_pore_flux => col_wf%qflx_peat_connected_pore, & ! Output: event fast-path water flux (mm/s)
          t_soisno          =>    col_es%t_soisno        & ! Input:  [real(r8) (:,:) ]  soil temperature (Kelvin)
          )
 
@@ -592,6 +604,29 @@ contains
             dhkdw(c,j) = imped(c,j)*(2._r8*bsw(c,j)+3._r8)*s2* &
                  (1._r8/(watsat(c,j)+watsat(c,min(nlevsoi, j+1))))
 
+            ! Experimental liquid-connected path across partially frozen
+            ! upper peat interfaces. Keep the ordinary matrix solution when
+            ! disabled, unfrozen, or either side is completely ice-filled.
+            ! The extra conductance is bounded by a parameter and the open
+            ! pore fraction on both sides; its derivative is lagged for this
+            ! timestep rather than treating it as matrix-water conductance.
+            if (use_humhol .and. peat_partial_ice_liquid_kmax > 0._r8 .and. &
+                 j <= 3 .and. j < nlevbed) then
+               t = col_pp%topounit(c)
+               if (top_pp%peat_depth(t) > 0._r8 .and. &
+                    max(icefrac(c,j), icefrac(c,j+1)) > 0._r8 .and. &
+                    h2osoi_liq(c,j) > watmin .and. h2osoi_liq(c,j+1) > watmin) then
+                  connected_open = max(0._r8, min(1._r8-icefrac(c,j), &
+                       1._r8-icefrac(c,j+1)))
+                  partial_ice_hk = min(peat_partial_ice_liquid_kmax, &
+                       hksat(c,j)*connected_open**2)
+                  if (partial_ice_hk > hk(c,j)) then
+                     hk(c,j) = partial_ice_hk
+                     dhkdw(c,j) = 0._r8
+                  end if
+               end if
+            end if
+
             !compute un-restricted hydraulic conductivity
             !call soil_water_retention_curve%soil_hk(hksat(c,j), imped(c,j), s1, bsw(c,j), hktmp, dhkds)
             !if(hktmp/=hk(c,j))write(10,*)'diff',hktmp,hk(c,j)
@@ -641,6 +676,53 @@ contains
          end if
       end do
 
+      ! Event-driven flow through connected large pores in low-density peat.
+      ! Split a bounded fraction of incoming infiltration from the matrix
+      ! boundary flux and deliver it to the layer containing the water table.
+      ! No water is created and the matrix retention/K curve is unchanged.
+      do fc = 1, num_hydrologyc
+         c = filter_hydrologyc(fc)
+         connected_pore_flux(c) = 0._r8
+         connected_pore_target(c) = 0
+         nlevbed = nlev2bed(c)
+         if (use_humhol .and. use_jules_peat_hydraulics .and. &
+              peat_connected_pore_fraction_max > 0._r8 .and. &
+              qflx_infl(c) > 0._r8 .and. zwt(c) > 0.15_r8 .and. &
+              jwt_solve(c) >= 2 .and. jwt_solve(c) < nlevbed) then
+            t = col_pp%topounit(c)
+            if (top_pp%peat_depth(t) > 0._r8) then
+               connected_pore_target(c) = jwt_solve(c) + 1
+               connected_pore_bottleneck = 1._r8
+               do j = 1, connected_pore_target(c)
+                  if (icefrac(c,j) > 0.05_r8 .or. t_soisno(c,j) <= tfrz) then
+                     connected_pore_bottleneck = 0._r8
+                     exit
+                  end if
+                  connected_pore_bottleneck = min(connected_pore_bottleneck, &
+                       max(0._r8, min(1._r8, &
+                       (peat_connected_pore_density_cutoff - bulk_density(c,j)) / &
+                       (peat_connected_pore_density_cutoff - peat_hydraulic_bulk_density_min))))
+               end do
+               connected_pore_fraction = peat_connected_pore_fraction_max * &
+                    connected_pore_bottleneck
+               if (connected_pore_fraction > 0._r8) then
+                  connected_pore_weight = peat_connected_pore_radius_ratio**2
+                  connected_pore_activation = min(1._r8, qflx_infl(c) / &
+                       peat_connected_pore_infiltration_scale)
+                  connected_pore_share = connected_pore_activation * &
+                       connected_pore_fraction * connected_pore_weight / &
+                       (1._r8 - connected_pore_fraction + &
+                       connected_pore_fraction * connected_pore_weight)
+                  j = connected_pore_target(c)
+                  connected_pore_capacity = max(0._r8, &
+                       eff_porosity(c,j)*dzmm(c,j) - h2osoi_liq(c,j)) / dtime
+                  connected_pore_flux(c) = min(qflx_infl(c)*connected_pore_share, &
+                       hksat(c,j), connected_pore_capacity)
+               end if
+            end if
+         end if
+      end do
+
       ! Set up r, a, b, and c vectors for tridiagonal solution
 
       ! Node j=1 (top)
@@ -648,7 +730,7 @@ contains
       j = 1
       do fc = 1, num_hydrologyc
          c = filter_hydrologyc(fc)
-         qin(c,j)    = qflx_infl(c)
+         qin(c,j)    = qflx_infl(c) - connected_pore_flux(c)
          den    = (zmm(c,j+1)-zmm(c,j))
          dzq    = (zq(c,j+1)-zq(c,j))
          num    = (smp(c,j+1)-smp(c,j)) - dzq
@@ -773,6 +855,17 @@ contains
                cmx(c,j+1) =  0._r8
             end if
          endif
+      end do
+
+      ! A connected-pore packet passes through the unsaturated matrix without
+      ! exchanging water with intermediate layers. It enters the water-table
+      ! layer as a conservative source in the same implicit water solve.
+      do fc = 1, num_hydrologyc
+         c = filter_hydrologyc(fc)
+         if (connected_pore_target(c) > 0) then
+            j = connected_pore_target(c)
+            rmx(c,j) = rmx(c,j) + connected_pore_flux(c)
+         end if
       end do
 
       ! Solve for dwat
@@ -1121,7 +1214,8 @@ contains
             else
                qcharge(c) = qout(c,jwt_solve(c)) + &
                     dqodw1(c,jwt_solve(c))*dwat2(c,jwt_solve(c)) + &
-                    dqodw2(c,jwt_solve(c))*dwat2(c,jwt_solve(c)+1)
+                    dqodw2(c,jwt_solve(c))*dwat2(c,jwt_solve(c)+1) + &
+                    connected_pore_flux(c)
             endif
          endif
 
@@ -1180,8 +1274,9 @@ contains
       ! Retain the vertical water fluxes used by this hydrology solve for
       ! conservative dissolved-tracer transport. Interfaces below bedrock do
       ! not participate in the solve and must not retain their allocation fill
-      ! value. qin(c,1) is infiltration through the upper soil boundary;
-      ! qout(c,j) is positive downward through the lower face of layer j.
+      ! value. qin(c,1) is matrix infiltration; qout(c,j) is positive
+      ! downward matrix flux. The connected-pore water is assumed solute-poor
+      ! rainwater and is excluded from the dissolved-tracer matrix flux.
       do fc = 1, num_hydrologyc
          c = filter_hydrologyc(fc)
          nlevbed = nlev2bed(c)
@@ -1191,6 +1286,21 @@ contains
          end do
          do j = nlevbed+1, nlevgrnd
             qflx_adv(c,j) = 0._r8
+         end do
+         ! The Darcy qout above is evaluated before the implicit solve; it
+         ! can be much larger than the water actually exchanged after the
+         ! solve and the conservative layer corrections. Diagnose realized
+         ! interface flow from each layer's liquid-water budget instead.
+         ! The history field reports total realized water flux, including the
+         ! connected path; the layer budget removes that flux at its receiver.
+         qflx_adv_hist(c,1) = qflx_infl(c)
+         do j = 1, nlevbed-1
+            qflx_adv_hist(c,j+1) = qflx_adv_hist(c,j) - &
+                 qflx_rootsoi_col(c,j) - &
+                 (h2osoi_liq(c,j)-h2osoi_liq_before(c,j))/dtime
+         end do
+         do j = nlevbed+1, nlevgrnd
+            qflx_adv_hist(c,j) = 0._r8
          end do
       end do
 

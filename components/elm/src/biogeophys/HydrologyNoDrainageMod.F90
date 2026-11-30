@@ -181,6 +181,15 @@ contains
       call BuildSnowFilter(bounds, num_nolakec, filter_nolakec, &
            num_snowc, filter_snowc, num_nosnowc, filter_nosnowc)
 
+      ! The stand-alone moss surface removes the duplicate bare-ground vapor
+      ! pathway in SoilFluxes. Reconcile the remaining lower-surface flux with
+      ! the snow state used by hydrology so a change in snow-cover state does
+      ! not leave the component fluxes inconsistent with qflx_evap_soi.
+      if (use_prognostic_moss_water) then
+         call ReconcileStandaloneMossSurfaceVapor(bounds, num_hydrologyc, &
+              filter_hydrologyc)
+      end if
+
 
       ! Determine the change of snow mass and the snow water onto soil
 
@@ -216,7 +225,7 @@ contains
 
       if (use_prognostic_moss_water) then
          call MossWaterExchange(bounds, num_hydrologyc, filter_hydrologyc, &
-              soilstate_vars, dtime)
+              soilstate_vars, canopystate_vars, dtime)
       end if
 
       !!TODO:  need to fix the waterstate_vars dependence here.
@@ -638,10 +647,14 @@ contains
 
   !-----------------------------------------------------------------------
   subroutine MossWaterExchange(bounds, num_hydrologyc, filter_hydrologyc, &
-       soilstate_vars, dtime)
+       soilstate_vars, canopystate_vars, dtime)
     ! Conservative operator-split exchange between the living-moss water
     ! store and the upper peat. Positive flux is from soil to moss.
-    use elm_varctl       , only : use_prognostic_moss_water
+    use elm_varctl       , only : use_prognostic_moss_water, use_cn, use_moss_understory
+    use TopounitType     , only : top_pp
+    use pftvarcon        , only : slatop
+    use VegetationDataType, only : moss_overlay_dry_mass_kg
+    use SharedParamsMod  , only : moss_dry_mass_from_lai
     use subgridAveMod    , only : p2c
     use SharedParamsMod  , only : moss_water_layer_thickness, &
          moss_water_saturated_suction, moss_water_clapp_hornberger_b, &
@@ -654,8 +667,10 @@ contains
     integer              , intent(in)    :: num_hydrologyc
     integer              , intent(in)    :: filter_hydrologyc(:)
     type(soilstate_type) , intent(inout) :: soilstate_vars
+    type(canopystate_type), intent(in)   :: canopystate_vars
     real(r8)             , intent(in)    :: dtime
-    integer :: c, p, pi, fc
+    integer :: c, p, pi, fc, moss_itype
+    logical :: understory
     real(r8) :: store_min, store_max, se, se_interface, psi_moss, kmoss, ksoil
     real(r8) :: moss_biomass_kg, moss_water_ratio
     real(r8) :: resistance, head_soil, head_moss, qdesired
@@ -671,7 +686,8 @@ contains
     qcol(:) = 0._r8
     qscale(:) = 1._r8
     veg_wf%qflx_moss_soil(bounds%begp:bounds%endp) = 0._r8
-    veg_wf%qflx_moss_atm(bounds%begp:bounds%endp) = 0._r8
+    veg_wf%qflx_moss_atm(bounds%begp:bounds%endp) = &
+         veg_wf%qflx_moss_rain(bounds%begp:bounds%endp)
     substrate_rewetting_timescale = &
          moss_water_substrate_rewetting_timescale_days * 86400._r8
 
@@ -681,20 +697,40 @@ contains
     ! This is an internal, exactly conservative transfer; water above the
     ! biomass-scaled holding capacity remains in the free interception store.
     do p = bounds%begp, bounds%endp
+       understory = use_moss_understory .and. veg_pp%is_on_soil_col(p) .and. &
+            top_pp%peat_depth(veg_pp%topounit(p)) > 0._r8 .and. &
+            nint(veg_vp%nonvascular(veg_pp%itype(p))) /= 1 .and. &
+            canopystate_vars%moss_understory_lai_patch(p) > 0._r8
        if (veg_pp%active(p) .and. &
-            nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
+            (nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1 .or. understory)) then
           veg_ws%h2o_moss_storage(p) = max(store_min, &
                veg_ws%h2o_moss_storage(p) - &
-               max(0._r8, veg_wf%qflx_tran_veg(p)) * dtime)
-          moss_biomass_kg = max(0._r8, veg_cs%totvegc(p)) * &
-               1.e-3_r8 / moss_carbon_fraction_dry_mass
+               (merge(veg_wf%qflx_moss_evap(p), &
+               max(0._r8, veg_wf%qflx_tran_veg(p)) + &
+               veg_wf%qflx_moss_evap(p), understory)) * dtime)
+          if (use_cn) then
+             if (understory) then
+                moss_biomass_kg = moss_overlay_dry_mass_kg(veg_pp%column(p))
+             else
+                moss_biomass_kg = max(0._r8, veg_cs%totvegc(p)) * &
+                     1.e-3_r8 / moss_carbon_fraction_dry_mass
+             end if
+          else
+             moss_itype = veg_pp%itype(p)
+             if (understory) moss_itype = 18
+             moss_biomass_kg = moss_dry_mass_from_lai( &
+                  merge(canopystate_vars%moss_understory_lai_patch(p), &
+                  canopystate_vars%tlai_patch(p), understory), slatop(moss_itype), &
+                  veg_vp%froot_leaf(moss_itype))
+          end if
           store_max = moss_biomass_kg * moss_water_drainage_threshold
-          retained_water = min(max(0._r8, veg_ws%h2ocan(p)), &
+          retained_water = 0._r8
+          if (.not. understory) retained_water = min(max(0._r8, veg_ws%h2ocan(p)), &
                max(0._r8, store_max - veg_ws%h2o_moss_storage(p)))
           veg_ws%h2o_moss_storage(p) = veg_ws%h2o_moss_storage(p) + &
                retained_water
           veg_ws%h2ocan(p) = max(0._r8, veg_ws%h2ocan(p) - retained_water)
-          veg_wf%qflx_moss_atm(p) = retained_water / dtime
+          veg_wf%qflx_moss_atm(p) = veg_wf%qflx_moss_atm(p) + retained_water / dtime
        end if
     end do
 
@@ -711,10 +747,27 @@ contains
        c = filter_hydrologyc(fc)
        do pi = 1, col_pp%npfts(c)
           p = col_pp%pfti(c) + pi - 1
+          understory = use_moss_understory .and. veg_pp%is_on_soil_col(p) .and. &
+               top_pp%peat_depth(veg_pp%topounit(p)) > 0._r8 .and. &
+               nint(veg_vp%nonvascular(veg_pp%itype(p))) /= 1 .and. &
+               canopystate_vars%moss_understory_lai_patch(p) > 0._r8
           if (veg_pp%active(p) .and. &
-               nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
-             moss_biomass_kg = max(0._r8, veg_cs%totvegc(p)) * &
-                  1.e-3_r8 / moss_carbon_fraction_dry_mass
+               (nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1 .or. understory)) then
+             if (use_cn) then
+                if (understory) then
+                   moss_biomass_kg = moss_overlay_dry_mass_kg(c)
+                else
+                   moss_biomass_kg = max(0._r8, veg_cs%totvegc(p)) * &
+                        1.e-3_r8 / moss_carbon_fraction_dry_mass
+                end if
+             else
+                moss_itype = veg_pp%itype(p)
+                if (understory) moss_itype = 18
+                moss_biomass_kg = moss_dry_mass_from_lai( &
+                     merge(canopystate_vars%moss_understory_lai_patch(p), &
+                     canopystate_vars%tlai_patch(p), understory), slatop(moss_itype), &
+                     veg_vp%froot_leaf(moss_itype))
+             end if
              store_max = moss_biomass_kg * moss_water_drainage_threshold
              if (moss_biomass_kg > 1.e-12_r8) then
                 moss_water_ratio = veg_ws%h2o_moss_storage(p) / moss_biomass_kg
@@ -797,8 +850,12 @@ contains
        c = filter_hydrologyc(fc)
        do pi = 1, col_pp%npfts(c)
           p = col_pp%pfti(c) + pi - 1
+          understory = use_moss_understory .and. veg_pp%is_on_soil_col(p) .and. &
+               top_pp%peat_depth(veg_pp%topounit(p)) > 0._r8 .and. &
+               nint(veg_vp%nonvascular(veg_pp%itype(p))) /= 1 .and. &
+               canopystate_vars%moss_understory_lai_patch(p) > 0._r8
           if (veg_pp%active(p) .and. &
-               nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
+               (nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1 .or. understory)) then
              veg_wf%qflx_moss_soil(p) = veg_wf%qflx_moss_soil(p) * qscale(c)
              ! Do not truncate an over-capacity store when the receiving soil
              ! is temporarily full: retain that water and retry its return on
@@ -806,8 +863,21 @@ contains
              veg_ws%h2o_moss_storage(p) = max(store_min, &
                   veg_ws%h2o_moss_storage(p) + &
                   veg_wf%qflx_moss_soil(p) * dtime)
-             moss_biomass_kg = max(0._r8, veg_cs%totvegc(p)) * &
-                  1.e-3_r8 / moss_carbon_fraction_dry_mass
+             if (use_cn) then
+                if (understory) then
+                   moss_biomass_kg = moss_overlay_dry_mass_kg(c)
+                else
+                   moss_biomass_kg = max(0._r8, veg_cs%totvegc(p)) * &
+                        1.e-3_r8 / moss_carbon_fraction_dry_mass
+                end if
+             else
+                moss_itype = veg_pp%itype(p)
+                if (understory) moss_itype = 18
+                moss_biomass_kg = moss_dry_mass_from_lai( &
+                     merge(canopystate_vars%moss_understory_lai_patch(p), &
+                     canopystate_vars%tlai_patch(p), understory), slatop(moss_itype), &
+                     veg_vp%froot_leaf(moss_itype))
+             end if
              if (moss_biomass_kg > 1.e-12_r8) then
                 moss_water_ratio = veg_ws%h2o_moss_storage(p) / moss_biomass_kg
              else
@@ -821,6 +891,91 @@ contains
           end if
        end do
     end do
+
   end subroutine MossWaterExchange
+
+  !-----------------------------------------------------------------------
+  subroutine ReconcileStandaloneMossSurfaceVapor(bounds, num_hydrologyc, &
+       filter_hydrologyc)
+    ! Keep the snow/soil component fluxes used by hydrology exactly
+    ! consistent with the area-weighted atmospheric lower-surface flux after
+    ! the stand-alone moss carpet has suppressed exposed bare-ground vapor.
+    !$acc routine seq
+    use elm_varcon, only : tfrz
+    type(bounds_type), intent(in) :: bounds
+    integer, intent(in) :: num_hydrologyc
+    integer, intent(in) :: filter_hydrologyc(:)
+    integer :: c, fc, j, p, pi
+    logical :: standalone_moss
+    real(r8) :: snow_vapor, liquid_fraction, hydrology_fraction
+    real(r8), parameter :: snow_fraction_min = 1.e-12_r8
+
+    do fc = 1, num_hydrologyc
+       c = filter_hydrologyc(fc)
+       standalone_moss = .false.
+       do pi = 1, col_pp%npfts(c)
+          p = col_pp%pfti(c) + pi - 1
+          if (veg_pp%active(p) .and. &
+               nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
+             standalone_moss = .true.
+             exit
+          end if
+       end do
+       if (.not. standalone_moss) cycle
+
+       col_wf%qflx_sub_snow(c) = 0._r8
+       col_wf%qflx_evap_grnd(c) = 0._r8
+       col_wf%qflx_dew_snow(c) = 0._r8
+       col_wf%qflx_dew_grnd(c) = 0._r8
+
+       if (col_pp%snl(c) < 0 .and. &
+            col_ws%frac_sno_eff(c) > snow_fraction_min) then
+          ! SnowWater applies frac_sno_eff to these per-snow-area fluxes.
+          snow_vapor = col_wf%qflx_evap_soi(c) / col_ws%frac_sno_eff(c)
+          col_wf%qflx_ev_snow(c) = snow_vapor
+          col_wf%qflx_ev_soil(c) = 0._r8
+          col_wf%qflx_ev_h2osfc(c) = 0._r8
+          if (snow_vapor >= 0._r8) then
+             j = col_pp%snl(c) + 1
+             if (col_ws%h2osoi_liq(c,j) + col_ws%h2osoi_ice(c,j) > 0._r8) then
+                liquid_fraction = col_ws%h2osoi_liq(c,j) / &
+                     (col_ws%h2osoi_liq(c,j) + col_ws%h2osoi_ice(c,j))
+             else
+                liquid_fraction = 0._r8
+             end if
+             col_wf%qflx_evap_grnd(c) = snow_vapor * liquid_fraction
+             col_wf%qflx_sub_snow(c) = snow_vapor - &
+                  col_wf%qflx_evap_grnd(c)
+          else if (col_es%t_grnd(c) < tfrz) then
+             col_wf%qflx_dew_snow(c) = abs(snow_vapor)
+          else
+             col_wf%qflx_dew_grnd(c) = abs(snow_vapor)
+          end if
+       else
+          ! With no resolved snow layer (snl >= 0), SoilHydrology explicitly
+          ! sets its hydrologic snow fraction to zero, even when a thin snow
+          ! cover leaves frac_sno_eff > 0. It then applies qflx_evap_grnd over
+          ! the complete non-ponded area. Convert the area-weighted retained
+          ! lower-surface flux using that same control area; subtracting
+          ! frac_sno_eff here would remove the thin-snow share twice.
+          ! Positive flux is evaporation; negative flux is condensation.
+          hydrology_fraction = max(0._r8, 1._r8-col_ws%frac_h2osfc(c))
+          col_wf%qflx_ev_snow(c) = 0._r8
+          if (hydrology_fraction > snow_fraction_min) then
+             col_wf%qflx_ev_soil(c) = &
+                  col_wf%qflx_evap_soi(c) / hydrology_fraction
+             col_wf%qflx_ev_h2osfc(c) = 0._r8
+             col_wf%qflx_evap_grnd(c) = col_wf%qflx_ev_soil(c)
+          else if (col_ws%frac_h2osfc(c) > snow_fraction_min) then
+             col_wf%qflx_ev_soil(c) = 0._r8
+             col_wf%qflx_ev_h2osfc(c) = col_wf%qflx_evap_soi(c) / &
+                  col_ws%frac_h2osfc(c)
+          else
+             col_wf%qflx_ev_soil(c) = 0._r8
+             col_wf%qflx_ev_h2osfc(c) = 0._r8
+          end if
+       end if
+    end do
+  end subroutine ReconcileStandaloneMossSurfaceVapor
 
 end Module HydrologyNoDrainageMod

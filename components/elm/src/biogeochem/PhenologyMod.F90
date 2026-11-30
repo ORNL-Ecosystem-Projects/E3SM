@@ -14,10 +14,11 @@ module PhenologyMod
   use shr_sys_mod         , only : shr_sys_flush
   use decompMod           , only : bounds_type
   use elm_varpar          , only : numpft
-  use elm_varctl          , only : iulog, use_humhol
+  use elm_varctl          , only : iulog, use_humhol, use_microbe_methane
   use elm_varcon          , only : tfrz
   use elm_varcon          , only : secspday
   use pftvarcon           , only : npeat_ndllf_dcd_brl_tree, npeat_nbrdlf_dcd_brl_shrub
+  use pftvarcon           , only : nonvascular
   use abortutils          , only : endrun
   use CanopyStateType     , only : canopystate_type
   use CNStateType         , only : cnstate_type
@@ -3212,7 +3213,7 @@ contains
 
          leafcn                =>    veg_vp%leafcn                           , & ! Input:  [real(r8) (:) ]  leaf C:N (gC/gN)
          season_decid          =>    veg_vp%season_decid                     , & ! Input:  [real(r8) (:) ]  seasonal-deciduous flag
-         leaf_offset_senescence_fraction => veg_vp%leaf_offset_senescence_fraction , & ! Input: fraction shed per offset
+         leaf_offset_senescence_fraction => veg_vp%leaf_offset_senescence_fraction , & ! Input: leaf and fine-root fraction shed per offset
          lflitcn               =>    veg_vp%lflitcn                          , & ! Input:  [real(r8) (:) ]  leaf litter C:N (gC/gN)
          frootcn               =>    veg_vp%frootcn                          , & ! Input:  [real(r8) (:) ]  fine root C:N (gC/gN)
          livewdcn              =>    veg_vp%livewdcn                         , & ! Input:  [real(r8) (:) ]  live wood C:N (gC/gN)
@@ -3292,20 +3293,14 @@ contains
             if (.not. iscft(ivt(p)) .and. season_decid(ivt(p)) == 1._r8 .and. &
                 leaf_offset_senescence_fraction(ivt(p)) < 1._r8) then
                ! A constant offset-period hazard leaves (1-f) of the displayed
-               ! leaf pool after one offset, without a separate leaf-age cohort.
-               ! Fine roots retain their original complete seasonal offset.
+               ! leaf and fine-root pools after one offset, without separate
+               ! age cohorts. The retained roots continue to support retained
+               ! leaves in the following season.
                t1 = 1._r8 / dt
                leaf_loss_fraction = 1._r8 - exp(log(1._r8 - leaf_offset_senescence_fraction(ivt(p))) * &
                     dt / max(PhenolParamsInst%ndays_off * secspday, dt))
                leafc_to_litter(p) = leaf_loss_fraction * (leafc(p) * t1 + cpool_to_leafc(p))
-               if (offset_counter(p) <= dt) then
-                  frootc_to_litter(p) = t1 * frootc(p) + cpool_to_frootc(p)
-               else
-                  t1 = dt * 2._r8 / (offset_counter(p) * offset_counter(p))
-                  frootc_to_litter(p) = prev_frootc_to_litter(p) + &
-                       t1 * (frootc(p) - prev_frootc_to_litter(p) * offset_counter(p))
-                  t1 = 1._r8 / dt
-               end if
+               frootc_to_litter(p) = leaf_loss_fraction * (frootc(p) * t1 + cpool_to_frootc(p))
             else if (offset_counter(p) <= dt) then
                t1 = 1.0_r8 / dt
                if (iscft(ivt(p))) then
@@ -3649,7 +3644,7 @@ contains
 
     associate(                                                                                       &
          ivt                                 =>    veg_pp%itype                                       , & ! Input:  [integer  (:)   ]  pft vegetation type
-         wtcol                               =>    veg_pp%wtcol                                       , & ! Input:  [real(r8) (:)   ]  weight (relative to column) for this pft (0-1)
+         wtcol                               =>    veg_pp%bgc_wtcol                                       , & ! Input:  [real(r8) (:)   ]  weight (relative to column) for this pft (0-1)
 
          lf_flab                             =>    veg_vp%lf_flab                              , & ! Input:  [real(r8) (:)   ]  leaf litter labile fraction
          lf_fcel                             =>    veg_vp%lf_fcel                              , & ! Input:  [real(r8) (:)   ]  leaf litter cellulose fraction
@@ -3691,6 +3686,18 @@ contains
                p = filter_soilp(fp)
                c = veg_pp%column(p)
                wt_col = wtcol(p)
+               if (use_microbe_methane .and. nonvascular(ivt(p)) == 1._r8) then
+                  col_cf%phenology_c_to_moss_litter_c(c,j) = col_cf%phenology_c_to_moss_litter_c(c,j) + &
+                       wt_col * (leafc_to_litter(p)*leaf_prof(p,j) + &
+                       frootc_to_litter(p)*froot_prof(p,j))
+                  col_nf%phenology_n_to_moss_litter_n(c,j) = col_nf%phenology_n_to_moss_litter_n(c,j) + &
+                       wt_col * (leafn_to_litter(p)*leaf_prof(p,j) + &
+                       frootn_to_litter(p)*froot_prof(p,j))
+                  col_pf%phenology_p_to_moss_litter_p(c,j) = col_pf%phenology_p_to_moss_litter_p(c,j) + &
+                       wt_col * (leafp_to_litter(p)*leaf_prof(p,j) + &
+                       frootp_to_litter(p)*froot_prof(p,j))
+                  cycle
+               end if
                ! leaf litter carbon fluxes
                phenology_c_to_litr_met_c(c,j) = phenology_c_to_litr_met_c(c,j) &
                    + leafc_to_litter(p) * lf_flab(ivt(p)) * wt_col * leaf_prof(p,j)
@@ -3801,7 +3808,7 @@ contains
 
    associate(&
    ivt                                 =>   veg_pp%itype                                    , & ! Input:  [integer (:)]  pft vegetation type
-   wtcol                               =>   veg_pp%wtcol                                    , & ! Input:  [real(r8) (:)]  pft weight relative to column (0-1)
+   wtcol                               =>   veg_pp%bgc_wtcol                                    , & ! Input:  [real(r8) (:)]  pft weight relative to column (0-1)
    phrv_leafc_to_prod1c                =>   veg_cf%hrv_leafc_to_prod1c    , & ! Input:  [real(r8) (:)] crop leafc harvested
    phrv_livestemc_to_prod1c            =>   veg_cf%hrv_livestemc_to_prod1c, & ! Input:  [real(r8) (:)] crop stemc harvested
    phrv_grainc_to_prod1c               =>   veg_cf%hrv_grainc_to_prod1c   , & ! Input:  [real(r8) (:)] crop grainc harvested
@@ -3826,7 +3833,7 @@ contains
          if (pi <=  col_pp%npfts(c)) then
             p = col_pp%pfti(c) + pi - 1
 
-            if (veg_pp%active(p)) then
+            if (veg_pp%bgc_active(p)) then
 
                 phrv_cropc_to_prod1c(p) = phrv_leafc_to_prod1c(p) + phrv_livestemc_to_prod1c(p) + &
                                          phrv_grainc_to_prod1c(p)

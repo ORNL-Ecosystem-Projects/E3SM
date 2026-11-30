@@ -14,7 +14,7 @@ module SoilLittVertTranspMod
   use elm_varcon             , only : secspday
   use decompMod              , only : bounds_type
   use abortutils             , only : endrun
-  use CNDecompCascadeConType , only : decomp_cascade_con
+  use CNDecompCascadeConType , only : decomp_cascade_con, spinup_factor_for_column
   use MicrobeDecompMod       , only : MicrobeDecompParamsInst
   use SharedParamsMod        , only : peat_compaction_surface_density, &
                                       peat_compaction_deep_density, &
@@ -543,8 +543,8 @@ contains
                   if (.not. is_dissolved(s)) then
                      peat_pool_factor = 1._r8
                      if (spinup_state == 1) then
-                        peat_pool_factor = spinup_factor(s)
-                        if (spinup_factor(s) > 1._r8 .and. year_curr >= 40) then
+                        peat_pool_factor = spinup_factor_for_column(c,s)
+                        if (peat_pool_factor > 1._r8 .and. year_curr >= 40) then
                            peat_pool_factor = peat_pool_factor / &
                                 max(cnstate_vars%scalaravg_col(c,j), epsilon)
                         end if
@@ -683,7 +683,16 @@ contains
                !$acc& private(c,t,peat_depth_factor)
                do fc = 1, num_soilc
                   c = filter_soilc (fc)
-                  if  ( ( max(altmax(c), altmax_lastyear(c)) <= max_altdepth_cryoturbation ) .and. &
+                  if (peat_dynamic_column(fc)) then
+                     ! Dynamic peat compaction applies in permafrost peat as
+                     ! well as in seasonally or fully thawed peat. Initialize
+                     ! its interfaces here and construct the conservative
+                     ! burial velocity in the top-down pass below. Do not let
+                     ! the generic ALT-based cryoturbation branch suppress
+                     ! burial when ALT is below its cryoturbation threshold.
+                     som_adv_coef(c,j) = 0._r8
+                     som_diffus_coef(c,j) = peat_som_diffus
+                  elseif  ( ( max(altmax(c), altmax_lastyear(c)) <= max_altdepth_cryoturbation ) .and. &
                      ( max(altmax(c), altmax_lastyear(c)) > 0._r8) ) then
                      if ( zisoi(j) < max(altmax(c), altmax_lastyear(c)) ) then
                         som_diffus_coef(c,j) = cryoturb_diffusion_k
@@ -740,9 +749,7 @@ contains
             !$acc& peat_physical_density,peat_target_density)
             do fc = 1, num_soilc
                c = filter_soilc(fc)
-               if (peat_dynamic_column(fc) .and. &
-                    max(altmax(c), altmax_lastyear(c)) > &
-                    max_altdepth_cryoturbation) then
+               if (peat_dynamic_column(fc)) then
                   t = col_pp%topounit(c)
                   !$acc loop seq
                   do j = 2,nlevdecomp
@@ -825,7 +832,7 @@ contains
 
                         if ( spinup_state .eq. 1 ) then
                            ! increase transport (both advection and diffusion) by the same factor as accelerated decomposition for a given pool
-                           spinup_term = spinup_factor(s)
+                           spinup_term = spinup_factor_for_column(c,s)
                         else
                            spinup_term = 1.
                         endif

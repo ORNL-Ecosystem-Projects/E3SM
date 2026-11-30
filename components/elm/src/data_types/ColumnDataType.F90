@@ -16,7 +16,7 @@ module ColumnDataType
   use elm_varpar      , only : nlevsoi, nlevsno, nlevgrnd, nlevlak, nlevurb
   use elm_varpar      , only : ndecomp_cascade_transitions, ndecomp_pools, nlevcan
   use elm_varpar      , only : nlevdecomp_full, crop_prog, nlevdecomp
-  use elm_varpar      , only : i_met_lit, i_cel_lit, i_lig_lit, i_cwd
+  use elm_varpar      , only : i_met_lit, i_cel_lit, i_lig_lit, i_moss_lit, i_cwd
   use elm_varcon      , only : spval, ispval, zlnd, snw_rds_min, denice, denh2o, tfrz, pondmx
   use elm_varcon      , only : watmin, bdsno, bdfirn, zsoi, zisoi, dzsoi_decomp
   use elm_varcon      , only : c13ratio, c14ratio, secspday
@@ -48,7 +48,8 @@ module ColumnDataType
   use restUtilMod
   use CNStateType     , only: cnstate_type
   use tracer_varcon   , only : is_active_betr_bgc
-  use CNDecompCascadeConType , only : decomp_cascade_con
+  use CNDecompCascadeConType , only : decomp_cascade_con, initial_cn_ratio_for_column, &
+       initial_cp_ratio_for_column, spinup_factor_for_column
   use ColumnType      , only : col_pp
   use LandunitType    , only : lun_pp
   use GridcellType    , only : grc_pp
@@ -494,6 +495,8 @@ module ColumnDataType
     real(r8), pointer :: qflx_gross_evap_soil (:)   => null() ! gross infiltration from soil, this satisfies the relationship qflx_infl = qflx_gross_infl_soil-qflx_gross_evap_soil
     real(r8), pointer :: qflx_gross_infl_soil (:)   => null() ! gross infiltration, before considering the evaporation
     real(r8), pointer :: qflx_adv             (:,:) => null() ! advective flux across different soil layer interfaces [mm H2O/s] [+ downward]
+    real(r8), pointer :: qflx_adv_upper_hist  (:,:) => null() ! upper-interface liquid flux for history (mm H2O/s) [+ downward]
+    real(r8), pointer :: qflx_peat_connected_pore (:) => null() ! fast rainwater transfer to the peat water-table layer (mm/s)
     real(r8), pointer :: qflx_rootsoi         (:,:) => null() ! root and soil water exchange [mm H2O/s] [+ into root]
     real(r8), pointer :: dwb                  (:)   => null() !  water mass change [+ increase] [mm H2O/s]
     real(r8), pointer :: qflx_infl            (:)   => null() ! infiltration (mm H2O /s)
@@ -543,7 +546,7 @@ module ColumnDataType
     real(r8), pointer :: qflx_to_downhill     (:)   => null() ! output from column to the downhill topounit (mm H2O/s))
     real(r8), pointer :: qflx_lat_aqu         (:)   => null() ! realized lateral aquifer exchange (mm H2O/s; positive into column)
     real(r8), pointer :: qflx_lat_aqu_layer   (:,:) => null() ! timestep-integrated lateral aquifer exchange by layer (mm H2O)
-    real(r8), pointer :: qflx_surf_input      (:)   => null() ! adjacent-topounit surface-water input (mm H2O/s; reserved for surface routing)
+    real(r8), pointer :: qflx_surf_input      (:)   => null() ! pond-to-flank exchange (mm H2O/s; positive into column)
 
     real(r8), pointer :: mflx_infl_1d         (:)   => null() ! infiltration source in top soil control volume (kg H2O /s)
     real(r8), pointer :: mflx_dew_1d          (:)   => null() ! liquid+snow dew source in top soil control volume (kg H2O /s)
@@ -594,6 +597,7 @@ module ColumnDataType
     real(r8), pointer :: phenology_c_to_litr_met_c             (:,:)   => null() ! C fluxes associated with phenology (litterfall and crop) to litter metabolic pool (gC/m3/s)
     real(r8), pointer :: phenology_c_to_litr_cel_c             (:,:)   => null() ! C fluxes associated with phenology (litterfall and crop) to litter cellulose pool (gC/m3/s)
     real(r8), pointer :: phenology_c_to_litr_lig_c             (:,:)   => null() ! C fluxes associated with phenology (litterfall and crop) to litter lignin pool (gC/m3/s)
+    real(r8), pointer :: phenology_c_to_moss_litter_c           (:,:)   => null() ! moss litter C input (gC/m3/s)
     ! gap mortality
     real(r8), pointer :: gap_mortality_c_to_litr_met_c         (:,:)   => null() ! C fluxes associated with gap mortality to litter metabolic pool (gC/m3/s)
     real(r8), pointer :: gap_mortality_c_to_litr_cel_c         (:,:)   => null() ! C fluxes associated with gap mortality to litter cellulose pool (gC/m3/s)
@@ -748,6 +752,7 @@ module ColumnDataType
     real(r8), pointer :: phenology_n_to_litr_met_n             (:,:)   => null() ! N fluxes associated with phenology (litterfall and crop) to litter metabolic pool (gN/m3/s)
     real(r8), pointer :: phenology_n_to_litr_cel_n             (:,:)   => null() ! N fluxes associated with phenology (litterfall and crop) to litter cellulose pool (gN/m3/s)
     real(r8), pointer :: phenology_n_to_litr_lig_n             (:,:)   => null() ! N fluxes associated with phenology (litterfall and crop) to litter lignin pool (gN/m3/s)
+    real(r8), pointer :: phenology_n_to_moss_litter_n           (:,:)   => null() ! moss litter N input (gN/m3/s)
     ! gap mortality fluxes
     real(r8), pointer :: gap_mortality_n_to_litr_met_n         (:,:)   => null() ! N fluxes associated with gap mortality to litter metabolic pool (gN/m3/s)
     real(r8), pointer :: gap_mortality_n_to_litr_cel_n         (:,:)   => null() ! N fluxes associated with gap mortality to litter cellulose pool (gN/m3/s)
@@ -957,6 +962,7 @@ module ColumnDataType
     real(r8), pointer :: phenology_p_to_litr_met_p             (:,:)   => null() ! P fluxes associated with phenology (litterfall and crop) to litter metabolic pool (gP/m3/s)
     real(r8), pointer :: phenology_p_to_litr_cel_p             (:,:)   => null() ! P fluxes associated with phenology (litterfall and crop) to litter cellulose pool (gP/m3/s)
     real(r8), pointer :: phenology_p_to_litr_lig_p             (:,:)   => null() ! P fluxes associated with phenology (litterfall and crop) to litter lignin pool (gP/m3/s)
+    real(r8), pointer :: phenology_p_to_moss_litter_p           (:,:)   => null() ! moss litter P input (gP/m3/s)
     real(r8), pointer :: gap_mortality_p_to_litr_met_p         (:,:)   => null() ! P fluxes associated with gap mortality to litter metabolic pool (gP/m3/s)
     real(r8), pointer :: gap_mortality_p_to_litr_cel_p         (:,:)   => null() ! P fluxes associated with gap mortality to litter cellulose pool (gP/m3/s)
     real(r8), pointer :: gap_mortality_p_to_litr_lig_p         (:,:)   => null() ! P fluxes associated with gap mortality to litter lignin pool (gP/m3/s)
@@ -2679,7 +2685,10 @@ contains
     integer            :: decomp_cascade_state, restart_file_decomp_cascade_state
     !-----------------------------------------------------------------------
 
-    if (do_budgets) then
+    ! The carbon-state restart routine is invoked once for each active isotope.
+    ! ENDCB is the shared C12 column budget state, so define/read it only on the
+    ! C12 pass to avoid duplicate NetCDF variable definitions when C14 is active.
+    if (do_budgets .and. carbon_type == 'c12') then
        call restartvar(ncid=ncid, flag=flag, varname='ENDCB', xtype=ncd_double,  &
          dim1name='column', &
          long_name='carbon balance at end of timestep', units='gC/m2', &
@@ -3098,11 +3107,11 @@ contains
               do c = bounds%begc, bounds%endc
                  do j = 1, nlevdecomp
                     if ( exit_spinup ) then
-                       m = decomp_cascade_con%spinup_factor(k)
-                       if (decomp_cascade_con%spinup_factor(k) > 1) m = m / cnstate_vars%scalaravg_col(c,j)
+                       m = spinup_factor_for_column(c,k)
+                       if (m > 1) m = m / cnstate_vars%scalaravg_col(c,j)
                     else if ( enter_spinup ) then
-                       m = 1. / decomp_cascade_con%spinup_factor(k)
-                       if (decomp_cascade_con%spinup_factor(k) > 1) m = m * cnstate_vars%scalaravg_col(c,j)
+                       m = 1. / spinup_factor_for_column(c,k)
+                       if (spinup_factor_for_column(c,k) > 1) m = m * cnstate_vars%scalaravg_col(c,j)
                     end if
                     this%decomp_cpools_vr(c,j,k) = this%decomp_cpools_vr(c,j,k) * m
                  end do ! nlevdecomp
@@ -3761,7 +3770,7 @@ contains
           this%sminn(c) = 0._r8
           do j = 1, nlevdecomp
              do k = 1, ndecomp_pools
-                this%decomp_npools_vr(c,j,k) = col_cs%decomp_cpools_vr(c,j,k) / decomp_cascade_con%initial_cn_ratio(k)
+                this%decomp_npools_vr(c,j,k) = col_cs%decomp_cpools_vr(c,j,k) / initial_cn_ratio_for_column(c,k)
              end do
              this%sminn_vr(c,j) = 0._r8
              this%ntrunc_vr(c,j) = 0._r8
@@ -3776,8 +3785,8 @@ contains
              end do
           end if
           do k = 1, ndecomp_pools
-             this%decomp_npools(c,k)    = col_cs%decomp_cpools(c,k)    / decomp_cascade_con%initial_cn_ratio(k)
-             this%decomp_npools_1m(c,k) = col_cs%decomp_cpools_1m(c,k) / decomp_cascade_con%initial_cn_ratio(k)
+             this%decomp_npools(c,k)    = col_cs%decomp_cpools(c,k)    / initial_cn_ratio_for_column(c,k)
+             this%decomp_npools_1m(c,k) = col_cs%decomp_cpools_1m(c,k) / initial_cn_ratio_for_column(c,k)
           end do
 
           do j = 1, nlevdecomp_full
@@ -4227,11 +4236,11 @@ contains
           do c = bounds%begc, bounds%endc
              do j = 1, nlevdecomp
                 if ( exit_spinup ) then
-		             m = decomp_cascade_con%spinup_factor(k)
-                   if (decomp_cascade_con%spinup_factor(k) > 1) m = m / cnstate_vars%scalaravg_col(c,j)
+		             m = spinup_factor_for_column(c,k)
+                   if (m > 1) m = m / cnstate_vars%scalaravg_col(c,j)
                 else if ( enter_spinup ) then
-                   m = 1. / decomp_cascade_con%spinup_factor(k)
-		             if (decomp_cascade_con%spinup_factor(k) > 1) m = m * cnstate_vars%scalaravg_col(c,j)
+                   m = 1. / spinup_factor_for_column(c,k)
+                   if (spinup_factor_for_column(c,k) > 1) m = m * cnstate_vars%scalaravg_col(c,j)
                 end if
                 this%decomp_npools_vr(c,j,k) = this%decomp_npools_vr(c,j,k) * m
              end do
@@ -4916,7 +4925,7 @@ contains
           this%sminp(c) = 0._r8
           do j = 1, nlevdecomp
              do k = 1, ndecomp_pools
-                this%decomp_ppools_vr(c,j,k) = col_cs%decomp_cpools_vr(c,j,k) / decomp_cascade_con%initial_cp_ratio(k)
+                this%decomp_ppools_vr(c,j,k) = col_cs%decomp_cpools_vr(c,j,k) / initial_cp_ratio_for_column(c,k)
              end do
              this%sminp_vr(c,j) = 0._r8
              this%ptrunc_vr(c,j) = 0._r8
@@ -4931,8 +4940,8 @@ contains
              end do
           end if
           do k = 1, ndecomp_pools
-             this%decomp_ppools(c,k)    = col_cs%decomp_cpools(c,k)    / decomp_cascade_con%initial_cp_ratio(k)
-             this%decomp_ppools_1m(c,k) = col_cs%decomp_cpools_1m(c,k) / decomp_cascade_con%initial_cp_ratio(k)
+             this%decomp_ppools(c,k)    = col_cs%decomp_cpools(c,k)    / initial_cp_ratio_for_column(c,k)
+             this%decomp_ppools_1m(c,k) = col_cs%decomp_cpools_1m(c,k) / initial_cp_ratio_for_column(c,k)
           end do
 
           do j = 1, nlevdecomp_full
@@ -5196,11 +5205,11 @@ contains
           do c = bounds%begc, bounds%endc
              do j = 1, nlevdecomp
 	             if ( exit_spinup ) then
-		             m = decomp_cascade_con%spinup_factor(k)
-                   if (decomp_cascade_con%spinup_factor(k) > 1) m = m  / cnstate_vars%scalaravg_col(c,j)
+		             m = spinup_factor_for_column(c,k)
+                   if (m > 1) m = m  / cnstate_vars%scalaravg_col(c,j)
                 else if ( enter_spinup ) then
-                   m = 1. / decomp_cascade_con%spinup_factor(k)
-		             if (decomp_cascade_con%spinup_factor(k) > 1) m = m  * cnstate_vars%scalaravg_col(c,j)
+                   m = 1. / spinup_factor_for_column(c,k)
+                   if (spinup_factor_for_column(c,k) > 1) m = m  * cnstate_vars%scalaravg_col(c,j)
                 end if
                 this%decomp_ppools_vr(c,j,k) = this%decomp_ppools_vr(c,j,k) * m
              end do
@@ -5883,6 +5892,8 @@ contains
     allocate(this%qflx_gross_evap_soil   (begc:endc))             ; this%qflx_gross_evap_soil (:)   = spval
     allocate(this%qflx_gross_infl_soil   (begc:endc))             ; this%qflx_gross_infl_soil (:)   = spval
     allocate(this%qflx_adv               (begc:endc,0:nlevgrnd))  ; this%qflx_adv             (:,:) = spval
+    allocate(this%qflx_adv_upper_hist    (begc:endc,1:nlevgrnd))  ; this%qflx_adv_upper_hist  (:,:) = 0._r8
+    allocate(this%qflx_peat_connected_pore (begc:endc))           ; this%qflx_peat_connected_pore(:) = 0._r8
     allocate(this%qflx_rootsoi           (begc:endc,1:nlevgrnd))  ; this%qflx_rootsoi         (:,:) = spval
     allocate(this%dwb                    (begc:endc))             ; this%dwb                  (:)   = spval
     allocate(this%qflx_infl              (begc:endc))             ; this%qflx_infl            (:)   = spval
@@ -5976,6 +5987,14 @@ contains
      call hist_addfld1d (fname='QINFL',  units='mm/s',  &
           avgflag='A', long_name='infiltration', &
            ptr_col=this%qflx_infl, c2l_scale_type='urbanf')
+
+    call hist_addfld2d (fname='QFLX_SOIL_LIQ_UPPER', units='mm/s', type2d='levgrnd', &
+         avgflag='A', long_name='liquid flux across upper interface of each soil layer; positive downward', &
+         ptr_col=this%qflx_adv_upper_hist, default='inactive')
+
+    call hist_addfld1d (fname='QFLX_PEAT_CONNECTED_PORE', units='mm/s', &
+         avgflag='A', long_name='event water transferred through connected peat pores to the water-table layer', &
+         ptr_col=this%qflx_peat_connected_pore, default='inactive')
 
     call hist_addfld2d (fname='QFLX_ROOTSOI', units='mm/s', type2d='levgrnd', &
          avgflag='A', long_name='root and soil water exchange; positive uptake into roots', &
@@ -6083,7 +6102,7 @@ contains
            ptr_col=this%qflx_lat_aqu_layer, default='inactive')
 
       call hist_addfld1d (fname='QFLX_SURF_INPUT', units='mm/s', &
-           avgflag='A', long_name='adjacent-topounit surface-water input; zero until surface routing is enabled', &
+           avgflag='A', long_name='pond-to-flank surface-water exchange; positive into column', &
            ptr_col=this%qflx_surf_input, c2l_scale_type='urbanf')
     endif
    
@@ -6296,6 +6315,7 @@ contains
     allocate(this%phenology_c_to_litr_met_c         (begc:endc,1:nlevdecomp_full)); this%phenology_c_to_litr_met_c    (:,:) = spval
     allocate(this%phenology_c_to_litr_cel_c         (begc:endc,1:nlevdecomp_full)); this%phenology_c_to_litr_cel_c    (:,:) = spval
     allocate(this%phenology_c_to_litr_lig_c         (begc:endc,1:nlevdecomp_full)); this%phenology_c_to_litr_lig_c    (:,:) = spval
+    allocate(this%phenology_c_to_moss_litter_c       (begc:endc,1:nlevdecomp_full)); this%phenology_c_to_moss_litter_c(:,:) = spval
     allocate(this%gap_mortality_c_to_litr_met_c     (begc:endc,1:nlevdecomp_full)); this%gap_mortality_c_to_litr_met_c(:,:) = spval
     allocate(this%gap_mortality_c_to_litr_cel_c     (begc:endc,1:nlevdecomp_full)); this%gap_mortality_c_to_litr_cel_c(:,:) = spval
     allocate(this%gap_mortality_c_to_litr_lig_c     (begc:endc,1:nlevdecomp_full)); this%gap_mortality_c_to_litr_lig_c(:,:) = spval
@@ -7848,6 +7868,7 @@ contains
                 this%phenology_c_to_litr_met_c(c,j)* dzsoi_decomp(j) + &
                 this%phenology_c_to_litr_cel_c(c,j)* dzsoi_decomp(j) + &
                 this%phenology_c_to_litr_lig_c(c,j)* dzsoi_decomp(j) + &
+                this%phenology_c_to_moss_litter_c(c,j)* dzsoi_decomp(j) + &
                 this%gap_mortality_c_to_litr_met_c(c,j)* dzsoi_decomp(j) + &
                 this%gap_mortality_c_to_litr_cel_c(c,j)* dzsoi_decomp(j) + &
                 this%gap_mortality_c_to_litr_lig_c(c,j)* dzsoi_decomp(j) + &
@@ -7980,6 +8001,7 @@ contains
           this%phenology_c_to_litr_met_c(i,j)     = value_column
           this%phenology_c_to_litr_cel_c(i,j)     = value_column
           this%phenology_c_to_litr_lig_c(i,j)     = value_column
+          this%phenology_c_to_moss_litter_c(i,j)   = value_column
 
           this%gap_mortality_c_to_litr_met_c(i,j) = value_column
           this%gap_mortality_c_to_litr_cel_c(i,j) = value_column
@@ -8364,6 +8386,10 @@ contains
                         + this%harvest_c_to_litr_lig_c(c,j)              &
                         + this%m_c_to_litr_lig_fire(c,j)
 
+             elseif (l==i_moss_lit) then
+                this%externalc_to_decomp_cpools(c,j,l) = &
+                     this%externalc_to_decomp_cpools(c,j,l) + this%phenology_c_to_moss_litter_c(c,j)
+
              ! for cwd
              elseif (l==i_cwd) then
                 this%externalc_to_decomp_cpools(c,j,l) =                 &
@@ -8538,6 +8564,7 @@ contains
     allocate(this%phenology_n_to_litr_met_n       (begc:endc, 1:nlevdecomp_full)) ; this%phenology_n_to_litr_met_n     (:,:) = spval
     allocate(this%phenology_n_to_litr_cel_n       (begc:endc, 1:nlevdecomp_full)) ; this%phenology_n_to_litr_cel_n     (:,:) = spval
     allocate(this%phenology_n_to_litr_lig_n       (begc:endc, 1:nlevdecomp_full)) ; this%phenology_n_to_litr_lig_n     (:,:) = spval
+    allocate(this%phenology_n_to_moss_litter_n     (begc:endc, 1:nlevdecomp_full)) ; this%phenology_n_to_moss_litter_n (:,:) = spval
     allocate(this%gap_mortality_n_to_litr_met_n   (begc:endc, 1:nlevdecomp_full)) ; this%gap_mortality_n_to_litr_met_n (:,:) = spval
     allocate(this%gap_mortality_n_to_litr_cel_n   (begc:endc, 1:nlevdecomp_full)) ; this%gap_mortality_n_to_litr_cel_n (:,:) = spval
     allocate(this%gap_mortality_n_to_litr_lig_n   (begc:endc, 1:nlevdecomp_full)) ; this%gap_mortality_n_to_litr_lig_n (:,:) = spval
@@ -9600,6 +9627,7 @@ contains
           this%phenology_n_to_litr_met_n(i,j)        = value_column
           this%phenology_n_to_litr_cel_n(i,j)        = value_column
           this%phenology_n_to_litr_lig_n(i,j)        = value_column
+          this%phenology_n_to_moss_litter_n(i,j)      = value_column
 
           ! gap mortality
           this%gap_mortality_n_to_litr_met_n(i,j)    = value_column
@@ -10096,6 +10124,7 @@ contains
                   this%phenology_n_to_litr_met_n(c,j)* dzsoi_decomp(j) + &
                   this%phenology_n_to_litr_cel_n(c,j)* dzsoi_decomp(j) + &
                   this%phenology_n_to_litr_lig_n(c,j)* dzsoi_decomp(j) + &
+                  this%phenology_n_to_moss_litter_n(c,j)* dzsoi_decomp(j) + &
                   this%gap_mortality_n_to_litr_met_n(c,j)* dzsoi_decomp(j) + &
                   this%gap_mortality_n_to_litr_cel_n(c,j)* dzsoi_decomp(j) + &
                   this%gap_mortality_n_to_litr_lig_n(c,j)* dzsoi_decomp(j) + &
@@ -10276,6 +10305,10 @@ contains
                      + this%harvest_n_to_litr_lig_n(c,j)              &
                      + this%m_n_to_litr_lig_fire(c,j)
 
+             elseif (l==i_moss_lit) then
+                this%externaln_to_decomp_npools(c,j,l) = &
+                     this%externaln_to_decomp_npools(c,j,l) + this%phenology_n_to_moss_litter_n(c,j)
+
              ! for cwd
              elseif (l==i_cwd) then
                 this%externaln_to_decomp_npools(c,j,l) =              &
@@ -10438,6 +10471,7 @@ contains
     allocate(this%phenology_p_to_litr_met_p        (begc:endc,1:nlevdecomp_full)) ; this%phenology_p_to_litr_met_p     (:,:) = spval
     allocate(this%phenology_p_to_litr_cel_p        (begc:endc,1:nlevdecomp_full)) ; this%phenology_p_to_litr_cel_p     (:,:) = spval
     allocate(this%phenology_p_to_litr_lig_p        (begc:endc,1:nlevdecomp_full)) ; this%phenology_p_to_litr_lig_p     (:,:) = spval
+    allocate(this%phenology_p_to_moss_litter_p      (begc:endc,1:nlevdecomp_full)) ; this%phenology_p_to_moss_litter_p (:,:) = spval
     allocate(this%gap_mortality_p_to_litr_met_p    (begc:endc,1:nlevdecomp_full)) ; this%gap_mortality_p_to_litr_met_p (:,:) = spval
     allocate(this%gap_mortality_p_to_litr_cel_p    (begc:endc,1:nlevdecomp_full)) ; this%gap_mortality_p_to_litr_cel_p (:,:) = spval
     allocate(this%gap_mortality_p_to_litr_lig_p    (begc:endc,1:nlevdecomp_full)) ; this%gap_mortality_p_to_litr_lig_p (:,:) = spval
@@ -11155,6 +11189,7 @@ contains
           this%phenology_p_to_litr_met_p(i,j)        = value_column
           this%phenology_p_to_litr_cel_p(i,j)        = value_column
           this%phenology_p_to_litr_lig_p(i,j)        = value_column
+          this%phenology_p_to_moss_litter_p(i,j)      = value_column
 
           ! gap mortality
           this%gap_mortality_p_to_litr_met_p(i,j)    = value_column
@@ -11666,6 +11701,7 @@ contains
                   this%phenology_p_to_litr_met_p(c,j)* dzsoi_decomp(j) + &
                   this%phenology_p_to_litr_cel_p(c,j)* dzsoi_decomp(j) + &
                   this%phenology_p_to_litr_lig_p(c,j)* dzsoi_decomp(j) + &
+                  this%phenology_p_to_moss_litter_p(c,j)* dzsoi_decomp(j) + &
                   this%gap_mortality_p_to_litr_met_p(c,j)* dzsoi_decomp(j) + &
                   this%gap_mortality_p_to_litr_cel_p(c,j)* dzsoi_decomp(j) + &
                   this%gap_mortality_p_to_litr_lig_p(c,j)* dzsoi_decomp(j) + &
@@ -11767,6 +11803,10 @@ contains
                      + this%dwt_frootp_to_litr_lig_p(c,j)             &
                      + this%gap_mortality_p_to_litr_lig_p(c,j)        &
                      + this%harvest_p_to_litr_lig_p(c,j)
+
+             elseif (l==i_moss_lit) then
+                this%externalp_to_decomp_ppools(c,j,l) = &
+                     this%externalp_to_decomp_ppools(c,j,l) + this%phenology_p_to_moss_litter_p(c,j)
 
              ! for cwd
              elseif (l==i_cwd) then

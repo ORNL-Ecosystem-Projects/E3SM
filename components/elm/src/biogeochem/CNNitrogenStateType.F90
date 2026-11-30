@@ -13,7 +13,7 @@ module CNNitrogenStateType
   use elm_varctl             , only : iulog, override_bgc_restart_mismatch_dump, spinup_state
   use decompMod              , only : bounds_type
   use pftvarcon              , only : iscft, nstor
-  use CNDecompCascadeConType , only : decomp_cascade_con
+  use CNDecompCascadeConType , only : decomp_cascade_con, initial_cn_ratio_for_column
   use VegetationPropertiesType         , only : veg_vp
   use abortutils             , only : endrun
   use spmdMod                , only : masterproc 
@@ -642,7 +642,7 @@ contains
           this%sminn_col(c) = 0._r8
           do j = 1, nlevdecomp
              do k = 1, ndecomp_pools
-                this%decomp_npools_vr_col(c,j,k) = decomp_cpools_vr_col(c,j,k) / decomp_cascade_con%initial_cn_ratio(k)
+                this%decomp_npools_vr_col(c,j,k) = decomp_cpools_vr_col(c,j,k) / initial_cn_ratio_for_column(c,k)
              end do
              this%sminn_vr_col(c,j) = 0._r8
              this%ntrunc_vr_col(c,j) = 0._r8
@@ -657,8 +657,8 @@ contains
              end do
           end if
           do k = 1, ndecomp_pools
-             this%decomp_npools_col(c,k)    = decomp_cpools_col(c,k)    / decomp_cascade_con%initial_cn_ratio(k)
-             this%decomp_npools_1m_col(c,k) = decomp_cpools_1m_col(c,k) / decomp_cascade_con%initial_cn_ratio(k)
+             this%decomp_npools_col(c,k)    = decomp_cpools_col(c,k)    / initial_cn_ratio_for_column(c,k)
+             this%decomp_npools_1m_col(c,k) = decomp_cpools_1m_col(c,k) / initial_cn_ratio_for_column(c,k)
           end do
 
           do j = 1, nlevdecomp_full
@@ -959,7 +959,7 @@ contains
     !
     ! !USES:
     use elm_varpar    , only: nlevdecomp,ndecomp_cascade_transitions,ndecomp_pools
-    use subgridAveMod , only: p2c
+    use subgridAveMod , only: p2c, p2c_bgc_1d_filter
     use elm_varpar    , only: nlevdecomp_full
     !
     ! !ARGUMENTS:
@@ -1030,19 +1030,19 @@ contains
 
    end do
 
-   call p2c(bounds, num_soilc, filter_soilc, &
+   call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         this%plant_n_buffer_patch(bounds%begp:bounds%endp), &
         this%plant_n_buffer_col(bounds%begc:bounds%endc))
 
-   call p2c(bounds, num_soilc, filter_soilc, &
+   call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         this%totvegn_patch(bounds%begp:bounds%endp), &
         this%totvegn_col(bounds%begc:bounds%endc))
 
-   call p2c(bounds, num_soilc, filter_soilc, &
+   call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         this%totpftn_patch(bounds%begp:bounds%endp), &
         this%totpftn_col(bounds%begc:bounds%endc))
 
-   call p2c(bounds, num_soilc, filter_soilc, &
+   call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
         this%cropseedn_deficit_patch(bounds%begp:bounds%endp), &
         cropseedn_deficit_col(bounds%begc:bounds%endc))
 

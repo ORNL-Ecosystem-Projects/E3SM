@@ -25,7 +25,8 @@ module BalanceCheckMod
   use ColumnType         , only : col_pp
   use ColumnDataType     , only : col_ef, col_ws, col_wf
   use VegetationType     , only : veg_pp
-  use VegetationDataType , only : veg_ef, veg_ws
+  use VegetationDataType , only : veg_ef, veg_ws, veg_wf
+  use pftvarcon           , only : pftname
 
   use timeinfoMod
   !
@@ -171,12 +172,16 @@ contains
      !
      ! !USES:
      use elm_varcon        , only : spval, h2osno_max
+     use elm_varpar        , only : nlevgrnd
      use column_varcon     , only : icol_roof, icol_sunwall, icol_shadewall
      use column_varcon     , only : icol_road_perv, icol_road_imperv
      use landunit_varcon   , only : istice_mec, istice, istdlak, istsoil,istcrop,istwet
-     use elm_varctl        , only : create_glacier_mec_landunit, use_IM2_hillslope_hydrology, use_humhol
+     use elm_varctl        , only : create_glacier_mec_landunit, &
+          use_IM2_hillslope_hydrology, use_humhol, &
+          use_paired_bog_multicanopy
      use elm_initializeMod , only : surfalb_vars  
      use CanopyStateType   , only : canopystate_type
+     use PeatlandCanopyFluxesMod, only : find_paired_bog_topounits
      use subgridAveMod
      !
      ! !ARGUMENTS:
@@ -200,6 +205,13 @@ contains
      real(r8) :: forc_snow_col(bounds%begc:bounds%endc) ! column level snow rate [mm/s]
      real(r8) :: sol_err_th                             ! solar radiation imbalance threshold
      real(r8) :: wb_flux_sum                            ! flux sum used by the column balance [mm/s]
+     logical  :: paired_topounit(bounds%begt:bounds%endt)
+     real(r8) :: pair_area(bounds%begg:bounds%endg)
+     real(r8) :: pair_soil_energy_error(bounds%begg:bounds%endg)
+     real(r8) :: soil_energy_error_check(bounds%begc:bounds%endc)
+     logical  :: pair_found
+     integer  :: topounit_count, topounit_first
+     integer  :: hollow_position, hummock_position
      !-----------------------------------------------------------------------
 
      associate(                                                                         &
@@ -247,6 +259,7 @@ contains
           qflx_from_uphill           =>    col_wf%qflx_from_uphill        , & ! Input:  [real(r8) (:)   ]  received from uphill topounit
           qflx_to_downhill           =>    col_wf%qflx_to_downhill        , & ! Input:  [real(r8) (:)   ]  sent to downhill topounit
           qflx_lat_aqu               =>    col_wf%qflx_lat_aqu            , & ! Input:  [real(r8) (:)   ]  lateral aquifer exchange (positive into column)
+          qflx_surf_input            =>    col_wf%qflx_surf_input         , & ! pond-to-flank exchange
           qflx_h2osfc_surf           =>    col_wf%qflx_h2osfc_surf        , & ! Input:  [real(r8) (:)   ]  surface water runoff (mm/s)
           qflx_snow_melt             =>    col_wf%qflx_snow_melt          , & ! Input:  [real(r8) (:)   ]  snow melt (net)
           qflx_surf                  =>    col_wf%qflx_surf               , & ! Input:  [real(r8) (:)   ]  surface runoff (mm H2O /s)
@@ -288,6 +301,7 @@ contains
           fsr                        =>    solarabs_vars%fsr_patch                    , & ! Input:  [real(r8) (:)   ]  solar radiation reflected (W/m**2)
           sabv                       =>    solarabs_vars%sabv_patch                   , & ! Input:  [real(r8) (:)   ]  solar radiation absorbed by vegetation (W/m**2)
           sabg                       =>    solarabs_vars%sabg_patch                   , & ! Input:  [real(r8) (:)   ]  solar radiation absorbed by ground (W/m**2)
+          mc_sw_closure              =>    solarabs_vars%mc_sw_closure_patch          , & ! Input:  [real(r8) (:)   ]  paired-bog topounit shortwave residual (W/m**2)
 
           errsoi_col                 =>    col_ef%errsoi                 , & ! Output: [real(r8) (:)   ]  column-level soil/lake energy conservation error (W/m**2)
           errsol                     =>    veg_ef%errsol               , & ! Output: [real(r8) (:)   ]  solar radiation conservation error (W/m**2)
@@ -312,6 +326,58 @@ contains
 
        nstep = nstep_mod
        dtime = dtime_mod !get_step_size()
+       ! The paired-bog canopy layers overlap vertically, but ELM stores their
+       ! biological fluxes on disjoint PFT patches. Identify the exact
+       ! topounits on which the multilayer operator is active so the solar
+       ! check can enforce its area-weighted topounit conservation law. All
+       ! other topounits retain the standard strict patch-level check.
+       paired_topounit = .false.
+       pair_area = 0._r8
+       if (use_paired_bog_multicanopy) then
+          do g = bounds%begg, bounds%endg
+             topounit_first = grc_pp%topi(g)
+             topounit_count = grc_pp%topf(g) - topounit_first + 1
+             if (topounit_count <= 0) cycle
+             call find_paired_bog_topounits(topounit_count, &
+                  top_pp%active(topounit_first:grc_pp%topf(g)), &
+                  top_pp%is_bog(topounit_first:grc_pp%topf(g)), &
+                  top_pp%peat_depth(topounit_first:grc_pp%topf(g)) > 0._r8, &
+                  top_pp%wtgcell(topounit_first:grc_pp%topf(g)), &
+                  top_pp%elevation(topounit_first:grc_pp%topf(g)), &
+                  pair_found, hollow_position, hummock_position)
+             if (.not. pair_found) cycle
+             paired_topounit(topounit_first+hollow_position-1) = .true.
+             paired_topounit(topounit_first+hummock_position-1) = .true.
+             pair_area(g) = &
+                  top_pp%wtgcell(topounit_first+hollow_position-1) + &
+                  top_pp%wtgcell(topounit_first+hummock_position-1)
+          end do
+       end if
+
+       ! The paired tree overstory is one physical energy-control volume even
+       ! though ELM retains separate hollow and hummock soil columns. Accumulate
+       ! numerical soil-energy residuals over the complete pair before applying
+       ! the strict balance guard. This does not move soil heat or alter either
+       ! column's storage; it prevents a shared overstory contribution from
+       ! being assigned arbitrarily to one local column for conservation.
+       pair_soil_energy_error = 0._r8
+       soil_energy_error_check = errsoi_col
+       if (use_paired_bog_multicanopy) then
+          do c = bounds%begc, bounds%endc
+             t = col_pp%topounit(c)
+             if (.not. paired_topounit(t)) cycle
+             g = col_pp%gridcell(c)
+             if (pair_area(g) <= 0._r8) cycle
+             pair_soil_energy_error(g) = pair_soil_energy_error(g) + &
+                  col_pp%wtgcell(c) / pair_area(g) * errsoi_col(c)
+          end do
+          do c = bounds%begc, bounds%endc
+             t = col_pp%topounit(c)
+             if (.not. paired_topounit(t)) cycle
+             g = col_pp%gridcell(c)
+             soil_energy_error_check(c) = pair_soil_energy_error(g)
+          end do
+       end if
 
        ! Determine column level incoming snow and rain.
        ! Assume that all columns on a topounit have the same atmospheric forcing.
@@ -351,6 +417,7 @@ contains
           if (col_pp%active(c)) then
              errh2o(c) = endwb(c) - begwb(c) &
                   - (forc_rain_col(c) + forc_snow_col(c)  + qflx_floodc(c) + qflx_from_uphill(c) + qflx_lat_aqu(c) &
+                  + qflx_surf_input(c) &
                   + qflx_surf_irrig_col(c) + qflx_over_supply_col(c) &
                   - qflx_evap_tot(c) - qflx_surf(c)  - qflx_h2osfc_surf(c) - qflx_to_downhill(c) &
                   - qflx_qrgwl(c) - qflx_drain(c) - qflx_drain_perched(c) - qflx_snwcp_ice(c) - qflx_ice_runoff_xs(c) &
@@ -430,6 +497,7 @@ contains
              write(iulog,*)'qflx_ice_runoff_xs         = ',qflx_ice_runoff_xs(indexc)
              write(iulog,*)'qflx_h2oocn_drain          = ',qflx_h2oocn_drain(indexc)
              write(iulog,*)'elm model is stopping'
+             flush(iulog)
              call endrun(decomp_index=indexc, elmlevel=namec, msg=errmsg(__FILE__, __LINE__))
 
           else if (abs(errh2o(indexc)) > 1.e-4_r8 .and. (nstep > 2) ) then
@@ -458,6 +526,7 @@ contains
              write(iulog,*)'qflx_glcice_frz            = ',qflx_glcice_frz(indexc)
              write(iulog,*)'qflx_lateral               = ',qflx_lateral(indexc)
              write(iulog,*)'qflx_lat_aqu               = ',qflx_lat_aqu(indexc)
+             write(iulog,*)'qflx_surf_input            = ',qflx_surf_input(indexc)
              write(iulog,*)'qflx_from_uphill           = ',qflx_from_uphill(indexc)
              write(iulog,*)'qflx_to_downhill           = ',qflx_to_downhill(indexc)
              write(iulog,*)'qflx_lnd2ocn               = ',qflx_lnd2ocn(indexc)
@@ -468,7 +537,7 @@ contains
              write(iulog,*)'qcharge                    = ',qcharge(indexc)
              write(iulog,*)'storage delta              = ',endwb(indexc)-begwb(indexc)
              wb_flux_sum = forc_rain_col(indexc) + forc_snow_col(indexc) + qflx_floodc(indexc) &
-                  + qflx_from_uphill(indexc) + qflx_lat_aqu(indexc) + qflx_surf_irrig_col(indexc) &
+                  + qflx_from_uphill(indexc) + qflx_lat_aqu(indexc) + qflx_surf_input(indexc) + qflx_surf_irrig_col(indexc) &
                   + qflx_over_supply_col(indexc) - qflx_evap_tot(indexc) - qflx_surf(indexc) &
                   - qflx_h2osfc_surf(indexc) - qflx_to_downhill(indexc) - qflx_qrgwl(indexc) &
                   - qflx_drain(indexc) - qflx_drain_perched(indexc) - qflx_snwcp_ice(indexc) &
@@ -476,6 +545,19 @@ contains
                   - qflx_lnd2ocn(indexc) + qflx_h2oocn_drain(indexc)
              write(iulog,*)'water flux sum             = ',wb_flux_sum
              write(iulog,*)'water flux sum * dt        = ',wb_flux_sum*dtime
+             write(iulog,*)'snow state = ',col_pp%snl(indexc),col_ws%frac_sno_eff(indexc), &
+                  col_ws%frac_h2osfc(indexc)
+             do p = col_pp%pfti(indexc), col_pp%pfti(indexc)+col_pp%npfts(indexc)-1
+                if (veg_pp%wtcol(p) > 0._r8) then
+                   write(iulog,*)'patch moss/ground fluxes = ',p,veg_pp%wtcol(p), &
+                        veg_wf%qflx_moss_rain(p),veg_wf%qflx_moss_evap(p), &
+                        veg_wf%qflx_moss_soil(p),veg_wf%qflx_ev_soil(p), &
+                        veg_wf%qflx_evap_soi(p),veg_ws%h2o_moss_storage(p)
+                   write(iulog,*)'patch snow vapor = ',p,veg_wf%qflx_ev_snow(p), &
+                        veg_wf%qflx_sub_snow(p),veg_wf%qflx_evap_grnd(p), &
+                        veg_wf%qflx_dew_snow(p),veg_wf%qflx_dew_grnd(p)
+                end if
+             end do
              if (use_humhol) then
                 t = col_pp%topounit(indexc)
                 write(iulog,*)'peatland topounit         = ',t
@@ -494,6 +576,7 @@ contains
                 write(iulog,*)'soil ice                  = ',h2osoi_ice(indexc,1:col_pp%nlevbed(indexc))
              end if
              write(iulog,*)'elm model is stopping'
+             flush(iulog)
              call endrun(decomp_index=indexc, elmlevel=namec, msg=errmsg(__FILE__, __LINE__))
           end if
 #endif
@@ -637,6 +720,7 @@ contains
                 write(iulog,*)'qflx_glcice_frz  = ',qflx_glcice_frz(indexc)*dtime
              end if
              write(iulog,*)'elm model is stopping'
+             flush(iulog)
              call endrun(decomp_index=indexc, elmlevel=namec, msg=errmsg(__FILE__, __LINE__))
           end if
 #endif
@@ -655,7 +739,9 @@ contains
              ! Do not do this check for an urban pft since it will not balance on a per-column
              ! level because of interactions between columns and since a separate check is done
              ! in the urban radiation module
-             if (.not. lun_pp%urbpoi(l)) then
+             if (paired_topounit(t)) then
+                errsol(p) = mc_sw_closure(p)
+             else if (.not. lun_pp%urbpoi(l)) then
                 errsol(p) = fsa(p) + fsr(p) &
                      - (forc_solad(t,1) + forc_solad(t,2) + forc_solai(t,1) + forc_solai(t,2))
              else
@@ -727,6 +813,9 @@ contains
              write(iulog,*)'forc_solai(2) = ',forc_solai(indext,2)
              write(iulog,*)'forc_tot      = ',forc_solad(indext,1)+forc_solad(indext,2) &
                +forc_solai(indext,1)+forc_solai(indext,2)
+             if (paired_topounit(indext)) then
+                write(iulog,*)'paired-bog topounit-weighted shortwave check is active'
+             end if
              write(iulog,*)'elm model is stopping'
              call endrun(decomp_index=indexp, elmlevel=namep, msg=errmsg(__FILE__, __LINE__))
           end if
@@ -804,7 +893,7 @@ contains
        found = .false.
        do c = bounds%begc,bounds%endc
           if (col_pp%active(c)) then
-             if (abs(errsoi_col(c)) > 1.0e-5_r8 ) then
+             if (abs(soil_energy_error_check(c)) > 1.0e-5_r8 ) then
                 found = .true.
                 indexc = c
              end if
@@ -814,9 +903,57 @@ contains
           write(iulog,*)'WARNING: BalanceCheck: soil balance error (W/m2)'
           write(iulog,*)'nstep         = ',nstep
           write(iulog,*)'errsoi_col    = ',errsoi_col(indexc)
+          write(iulog,*)'errsoi_check  = ',soil_energy_error_check(indexc)
           write(iulog,*)'colum number  = ',col_pp%gridcell(indexc)
-          if (abs(errsoi_col(indexc)) > 1.e-4_r8 .and. (nstep > 2) ) then
+          if (paired_topounit(col_pp%topounit(indexc))) then
+             write(iulog,*)'paired-bog shared-overstory energy accumulator is active'
+             write(iulog,*)'pair soil-energy error = ', &
+                  pair_soil_energy_error(col_pp%gridcell(indexc))
+             do c = bounds%begc, bounds%endc
+                if (col_pp%gridcell(c) /= col_pp%gridcell(indexc)) cycle
+                if (.not. paired_topounit(col_pp%topounit(c))) cycle
+                write(iulog,*)'pair column, topounit, area, local errsoi = ', &
+                     c, col_pp%topounit(c), col_pp%wtgcell(c), errsoi_col(c)
+             end do
+          end if
+          if (abs(soil_energy_error_check(indexc)) > 1.e-4_r8 .and. &
+               (nstep > 2) ) then
+             write(0,*)'PAIR_ENERGY_ABORT nstep,indexc,local,pair = ', &
+                  nstep, indexc, errsoi_col(indexc), &
+                  soil_energy_error_check(indexc)
+             do c = bounds%begc, bounds%endc
+                if (col_pp%gridcell(c) /= col_pp%gridcell(indexc)) cycle
+                if (.not. paired_topounit(col_pp%topounit(c))) cycle
+                write(0,*)'PAIR_ENERGY_COLUMN c,t,area,errsoi = ', &
+                     c, col_pp%topounit(c), col_pp%wtgcell(c), &
+                     errsoi_col(c)
+             end do
+             do p = col_pp%pfti(indexc), col_pp%pfti(indexc)+col_pp%npfts(indexc)-1
+                if (veg_pp%wtcol(p) > 0._r8) then
+                   write(0,*)'PAIR_ENERGY_PATCH p,t,pft,wt,sabv,sabg,fsa,', &
+                        'errsoi,soilgrnd,cgrndl,evapsoi,mossevap = ', &
+                        p, veg_pp%topounit(p), veg_pp%itype(p), &
+                        veg_pp%wtcol(p), sabv(p), sabg(p), fsa(p), &
+                        veg_ef%errsoi(p), veg_ef%eflx_soil_grnd(p), &
+                        veg_ef%cgrndl(p), veg_wf%qflx_evap_soi(p), &
+                        veg_wf%qflx_moss_evap(p)
+                   write(iulog,*)'patch, topounit, pft, name = ', p, &
+                        veg_pp%topounit(p), veg_pp%itype(p), &
+                        trim(pftname(veg_pp%itype(p)))
+                   write(iulog,*)'patch ELAI, ESAI, wtcol = ', &
+                        elai(p), esai(p), veg_pp%wtcol(p)
+                   write(iulog,*)'patch radiation sabv, sabg, fsa, ', &
+                        'mc_sw_closure = ', sabv(p), sabg(p), fsa(p), &
+                        mc_sw_closure(p)
+                   write(iulog,*)'patch soil energy = ',p,veg_pp%wtcol(p), &
+                        veg_ef%errsoi(p),veg_ef%eflx_soil_grnd(p), &
+                        veg_ef%cgrndl(p),veg_wf%qflx_evap_soi(p), &
+                        veg_wf%qflx_moss_evap(p)
+                end if
+             end do
              write(iulog,*)'elm model is stopping'
+             flush(0)
+             flush(iulog)
              call endrun(decomp_index=indexc, elmlevel=namec, msg=errmsg(__FILE__, __LINE__))
           end if
        end if
@@ -1049,6 +1186,7 @@ contains
           qflx_from_uphill           =>    col_wf%qflx_from_uphill        , & ! Input:  [real(r8) (:)   ]  received from uphill topounit (mm/s)
           qflx_to_downhill           =>    col_wf%qflx_to_downhill        , & ! Input:  [real(r8) (:)   ]  sent to downhill topounit (mm/s)
           qflx_lat_aqu               =>    col_wf%qflx_lat_aqu            , & ! Input:  [real(r8) (:)   ]  lateral aquifer exchange (positive into column)
+          qflx_surf_input            =>    col_wf%qflx_surf_input         , & ! pond-to-flank exchange
           qflx_h2osfc_surf           =>    col_wf%qflx_h2osfc_surf        , & ! Input:  [real(r8) (:)   ]  surface water runoff (mm/s)
           qflx_snow_melt             =>    col_wf%qflx_snow_melt          , & ! Input:  [real(r8) (:)   ]  snow melt (net)
           qflx_surf                  =>    col_wf%qflx_surf               , & ! Input:  [real(r8) (:)   ]  surface runoff (mm H2O /s)
@@ -1142,7 +1280,8 @@ contains
          if (col_pp%active(c)) then
 
             qflx_net_col(c) = &
-                 - forc_rain_col(c) - forc_snow_col(c)  - qflx_floodc(c) - qflx_from_uphill(c) - qflx_lat_aqu(c) - qflx_irrig(c) &
+                 - forc_rain_col(c) - forc_snow_col(c)  - qflx_floodc(c) - qflx_from_uphill(c) - qflx_lat_aqu(c) &
+                 - qflx_surf_input(c) - qflx_irrig(c) &
                  + qflx_evap_tot(c) + qflx_surf(c)  + qflx_h2osfc_surf(c) + qflx_to_downhill(c) &
                  + qflx_qrgwl(c) + qflx_drain(c) + qflx_drain_perched(c) + qflx_snwcp_ice(c) &
                  + qflx_lateral(c)

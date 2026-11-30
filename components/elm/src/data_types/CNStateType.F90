@@ -152,6 +152,9 @@ module CNStateType
      real(r8), pointer :: tempmax_retransn_patch       (:)     ! patch temporary annual max of retranslocated N pool (gN/m2)
      real(r8), pointer :: annmax_retransn_patch        (:)     ! patch annual max of retranslocated N pool (gN/m2)
      real(r8), pointer :: downreg_patch                (:)     ! patch fractional reduction in GPP due to N limitation (DIM)
+     real(r8), pointer :: fpa_patch                    (:)     ! fraction of available C allocated after N and P constraints
+     real(r8), pointer :: fpa_n_patch                  (:)     ! fraction of available C supported by N before joint limitation
+     real(r8), pointer :: fpa_p_patch                  (:)     ! fraction of available C supported by P before joint limitation
      real(r8), pointer :: rc14_atm_patch               (:)     ! patch C14O2/C12O2 in atmosphere
 
 
@@ -352,6 +355,9 @@ contains
     allocate(this%tempmax_retransn_patch      (begp:endp)) ;    this%tempmax_retransn_patch      (:) = spval
     allocate(this%annmax_retransn_patch       (begp:endp)) ;    this%annmax_retransn_patch       (:) = spval
     allocate(this%downreg_patch               (begp:endp)) ;    this%downreg_patch               (:) = spval
+    allocate(this%fpa_patch                   (begp:endp)) ;    this%fpa_patch                   (:) = spval
+    allocate(this%fpa_n_patch                 (begp:endp)) ;    this%fpa_n_patch                 (:) = spval
+    allocate(this%fpa_p_patch                 (begp:endp)) ;    this%fpa_p_patch                 (:) = spval
     allocate(this%rc14_atm_patch              (begp:endp)) ;    this%rc14_atm_patch              (:) = spval    
     allocate(this%onset_chil_patch            (begp:endp)) ;    this%onset_chil_patch            (:) = spval
     allocate(this%dayl_temp                   (begp:endp)) ;    this%dayl_temp                   (:) = spval
@@ -722,6 +728,21 @@ contains
     call hist_addfld1d (fname='DOWNREG', units='proportion', &
          avgflag='A', long_name='fractional reduction in GPP due to N limitation', &
          ptr_patch=this%downreg_patch, default='inactive')
+
+    if (nu_com == 'RD' .and. .not. use_fates) then
+       this%fpa_patch(begp:endp) = spval
+       call hist_addfld1d (fname='FPA', units='proportion', &
+            avgflag='A', long_name='fraction of available C allocated after N and P constraints', &
+            ptr_patch=this%fpa_patch)
+       this%fpa_n_patch(begp:endp) = spval
+       call hist_addfld1d (fname='FPA_N', units='proportion', &
+            avgflag='A', long_name='fraction of available C supported by N before joint limitation', &
+            ptr_patch=this%fpa_n_patch)
+       this%fpa_p_patch(begp:endp) = spval
+       call hist_addfld1d (fname='FPA_P', units='proportion', &
+            avgflag='A', long_name='fraction of available C supported by P before joint limitation', &
+            ptr_patch=this%fpa_p_patch)
+    end if
 
 
     !! add phosphorus -X.YANG
@@ -1180,6 +1201,9 @@ contains
           this%tempmax_retransn_patch(p)      = spval
           this%annmax_retransn_patch(p)       = spval
           this%downreg_patch(p)               = spval
+          this%fpa_patch(p)                   = spval
+          this%fpa_n_patch(p)                 = spval
+          this%fpa_p_patch(p)                 = spval
 
           this%p_allometry_patch(p)           = spval
           this%tempmax_retransp_patch(p)      = spval
@@ -1236,6 +1260,9 @@ contains
           this%tempmax_retransn_patch(p)      = 0._r8
           this%annmax_retransn_patch(p)       = 0._r8
           this%downreg_patch(p)               = 0._r8
+          this%fpa_patch(p)                   = 1._r8
+          this%fpa_n_patch(p)                 = 1._r8
+          this%fpa_p_patch(p)                 = 1._r8
 
           this%p_allometry_patch(p)           = 0._r8
           this%tempmax_retransp_patch(p)      = 0._r8

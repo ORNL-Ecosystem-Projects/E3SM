@@ -39,6 +39,7 @@ module CanopyStateType
      integer  , pointer :: frac_veg_nosno_alb_patch (:)   ! patch fraction of vegetation not covered by snow (0 OR 1) [-]
 
      real(r8) , pointer :: tlai_patch               (:)   ! patch canopy one-sided leaf area index, no burying by snow
+     real(r8) , pointer :: moss_understory_lai_patch (:)   ! prescribed moss LAI below vascular canopy (SP only)
      real(r8) , pointer :: tsai_patch               (:)   ! patch canopy one-sided stem area index, no burying by snow
      real(r8) , pointer :: tlai_hist_patch          (:)   ! patch canopy one-sided leaf area index, for SP mode
      real(r8) , pointer :: tsai_hist_patch          (:)   ! patch canopy one-sided stem area index, for SP mode
@@ -124,6 +125,7 @@ contains
     allocate(this%frac_veg_nosno_patch     (begp:endp))           ; this%frac_veg_nosno_patch     (:)   = ispval
     allocate(this%frac_veg_nosno_alb_patch (begp:endp))           ; this%frac_veg_nosno_alb_patch (:)   = 0
     allocate(this%tlai_patch               (begp:endp))           ; this%tlai_patch               (:)   = spval
+    allocate(this%moss_understory_lai_patch (begp:endp))           ; this%moss_understory_lai_patch (:)   = 0._r8
     allocate(this%tsai_patch               (begp:endp))           ; this%tsai_patch               (:)   = spval
     allocate(this%tlai_hist_patch          (begp:endp))           ; this%tlai_hist_patch          (:)   = spval
     allocate(this%tsai_hist_patch          (begp:endp))           ; this%tsai_hist_patch          (:)   = spval
@@ -210,6 +212,11 @@ contains
         call hist_addfld1d (fname='TLAI', units='1', &
              avgflag='A', long_name='total projected leaf area index', &
              ptr_patch=this%tlai_patch)
+
+        this%moss_understory_lai_patch(begp:endp) = 0._r8
+        call hist_addfld1d (fname='MOSS_UNDERSTORY_LAI', units='1', &
+             avgflag='A', long_name='prescribed moss LAI beneath vascular canopy', &
+             ptr_patch=this%moss_understory_lai_patch, default='inactive')
 
         this%tsai_patch(begp:endp) = spval
         call hist_addfld1d (fname='TSAI', units='1', &
@@ -506,6 +513,7 @@ contains
 
        this%frac_veg_nosno_patch(p) = 0._r8
        this%tlai_patch(p)       = 0._r8
+       this%moss_understory_lai_patch(p) = 0._r8
        this%tsai_patch(p)       = 0._r8
        this%elai_patch(p)       = 0._r8
        this%esai_patch(p)       = 0._r8

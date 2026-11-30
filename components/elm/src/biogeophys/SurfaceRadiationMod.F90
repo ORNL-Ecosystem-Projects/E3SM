@@ -7,8 +7,8 @@ module SurfaceRadiationMod
   ! !USES:
   use shr_kind_mod      , only : r8 => shr_kind_r8
   use shr_log_mod       , only : errMsg => shr_log_errMsg
-  use elm_varctl        , only : use_snicar_frc, use_fates, iulog, use_shrub_moss_shading, &
-                                 use_surface_structure_shading
+  use elm_varctl        , only : use_snicar_frc, use_fates, iulog, use_surface_structure_shading, &
+       use_paired_bog_multicanopy, bog_tree_gap_fraction
   use abortutils        , only : endrun
   use decompMod         , only : bounds_type
   use elm_varcon        , only : namec, spval, ispval
@@ -24,7 +24,8 @@ module SurfaceRadiationMod
   use ColumnDataType    , only : col_ws
   use VegetationType    , only : veg_pp
   use VegetationPropertiesType, only : veg_vp
-  use pftvarcon        , only : npeat_nbrdlf_dcd_brl_shrub
+  use pftvarcon         , only : pftname
+  use PeatlandCanopyFluxesMod, only : find_paired_bog_topounits
   use landunit_varcon   , only : istdlak
 
   use timeinfoMod
@@ -344,7 +345,7 @@ contains
      integer                , intent(in)    :: num_urbanc         ! number of urban columns in clump
      integer                , intent(in)    :: filter_urbanc(:)   ! urban column filter
      type(atm2lnd_type)     , intent(in)    :: atm2lnd_vars
-     type(surfalb_type)     , intent(in)    :: surfalb_vars
+     type(surfalb_type)     , intent(inout) :: surfalb_vars
      type(canopystate_type) , intent(inout) :: canopystate_vars
      type(solarabs_type)    , intent(inout) :: solarabs_vars
      type(surfrad_type)     , intent(inout) :: surfrad_vars
@@ -890,7 +891,906 @@ contains
 
      end associate
 
+#ifdef _OPENACC
+     if (use_paired_bog_multicanopy) then
+        call endrun('use_paired_bog_multicanopy radiation is not yet supported with OpenACC')
+     end if
+#else
+     if (use_paired_bog_multicanopy) then
+        call ApplyPairedBogLayeredRadiation(bounds, num_nourbanp, filter_nourbanp, &
+             canopystate_vars, surfalb_vars, solarabs_vars, surfrad_vars)
+     end if
+#endif
+
    end subroutine SurfaceRadiation
+
+!------------------------------------------------------------------------------
+
+   subroutine ApplyPairedBogLayeredRadiation(bounds, num_nourbanp, &
+        filter_nourbanp, canopystate_vars, surfalb_vars, solarabs_vars, &
+        surfrad_vars)
+
+     ! Apply a conservative one-way shortwave cascade to the paired bog:
+     ! atmosphere -> shared tree layer -> topounit understory -> moss/ground.
+     !
+     ! Tree optical depth is averaged once over the hummock/hollow pair and
+     ! applied with the configured canopy gap fraction. Shrubs and other low
+     ! vascular hosts supply a leaf-area-conserving optical depth spread over
+     ! each topounit. The current two-stream patch coefficients provide the
+     ! source optical properties; their ground-reflection gain is removed when
+     ! constructing conservative layer operators. Upward multiple scattering
+     ! between layers is not yet iterated; unresolved reflection is diagnosed
+     ! as the conservative residual. Moss shares the lower-surface energy
+     ! state, so radiation reaching moss and ground is one lower-boundary flux.
+
+     use elm_varpar, only : numrad, nlevcan, nlevsno
+
+     type(bounds_type)      , intent(in)    :: bounds
+     integer                , intent(in)    :: num_nourbanp
+     integer                , intent(in)    :: filter_nourbanp(:)
+     type(canopystate_type) , intent(in)    :: canopystate_vars
+     type(surfalb_type)     , intent(inout) :: surfalb_vars
+     type(solarabs_type)    , intent(inout) :: solarabs_vars
+     type(surfrad_type)     , intent(inout) :: surfrad_vars
+
+     real(r8), parameter :: eps = 1.e-12_r8
+     real(r8), parameter :: radiation_tolerance = 1.e-8_r8
+
+     integer :: c, f, fp, g, ib, iv, p, t
+     integer :: topounit_count, topounit_first
+     integer :: hollow_position, hummock_position
+     logical :: pair_found
+     logical :: paired_topounit(bounds%begt:bounds%endt)
+     logical :: tree_patch(bounds%begp:bounds%endp)
+     logical :: understory_patch(bounds%begp:bounds%endp)
+
+     real(r8) :: pair_area(bounds%begg:bounds%endg)
+     real(r8) :: tree_area(bounds%begg:bounds%endg)
+     real(r8) :: tree_cover(bounds%begg:bounds%endg)
+     real(r8) :: tree_fabd(bounds%begg:bounds%endg,numrad)
+     real(r8) :: tree_fabi(bounds%begg:bounds%endg,numrad)
+     real(r8) :: tree_ftdd(bounds%begg:bounds%endg,numrad)
+     real(r8) :: tree_ftid(bounds%begg:bounds%endg,numrad)
+     real(r8) :: tree_ftii(bounds%begg:bounds%endg,numrad)
+     real(r8) :: tree_tau_beam(bounds%begg:bounds%endg,numrad)
+     real(r8) :: tree_tau_direct(bounds%begg:bounds%endg,numrad)
+     real(r8) :: tree_tau_diffuse(bounds%begg:bounds%endg,numrad)
+
+     real(r8) :: understory_area(bounds%begt:bounds%endt)
+     real(r8) :: understory_fabd(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_fabi(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_ftdd(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_ftid(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_ftii(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_tau_beam(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_tau_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_tau_diffuse(bounds%begt:bounds%endt,numrad)
+
+     real(r8) :: tree_abs_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: tree_abs_diffuse(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_abs_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_abs_diffuse(bounds%begt:bounds%endt,numrad)
+     real(r8) :: below_tree_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: below_tree_diffuse_from_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: below_tree_diffuse_from_diffuse(bounds%begt:bounds%endt,numrad)
+     real(r8) :: lower_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: lower_diffuse_from_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: lower_diffuse_from_diffuse(bounds%begt:bounds%endt,numrad)
+     real(r8) :: tree_denom_direct(bounds%begg:bounds%endg,numrad)
+     real(r8) :: tree_denom_diffuse(bounds%begg:bounds%endg,numrad)
+     real(r8) :: understory_denom_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: understory_denom_diffuse(bounds%begt:bounds%endt,numrad)
+     real(r8) :: pair_tree_target_direct(bounds%begg:bounds%endg,numrad)
+     real(r8) :: pair_tree_target_diffuse(bounds%begg:bounds%endg,numrad)
+     real(r8) :: pair_tree_mapped_direct(bounds%begg:bounds%endg,numrad)
+     real(r8) :: pair_tree_mapped_diffuse(bounds%begg:bounds%endg,numrad)
+     real(r8) :: top_understory_mapped_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: top_understory_mapped_diffuse(bounds%begt:bounds%endt,numrad)
+     real(r8) :: ground_target_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: ground_target_diffuse(bounds%begt:bounds%endt,numrad)
+     real(r8) :: top_veg_abs_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: top_veg_abs_diffuse(bounds%begt:bounds%endt,numrad)
+     real(r8) :: top_reflect_direct(bounds%begt:bounds%endt,numrad)
+     real(r8) :: top_reflect_diffuse(bounds%begt:bounds%endt,numrad)
+
+     real(r8) :: patch_veg_abs_direct(bounds%begp:bounds%endp,numrad)
+     real(r8) :: patch_veg_abs_diffuse(bounds%begp:bounds%endp,numrad)
+     real(r8) :: patch_ground_abs_direct(bounds%begp:bounds%endp,numrad)
+     real(r8) :: patch_ground_abs_diffuse(bounds%begp:bounds%endp,numrad)
+     real(r8) :: patch_reflect_direct(bounds%begp:bounds%endp,numrad)
+     real(r8) :: patch_reflect_diffuse(bounds%begp:bounds%endp,numrad)
+     real(r8) :: old_sabg(bounds%begp:bounds%endp)
+     real(r8) :: old_sabg_snow(bounds%begp:bounds%endp)
+     real(r8) :: old_sabg_pen(bounds%begp:bounds%endp)
+
+     real(r8) :: incident_direct, incident_diffuse
+     real(r8) :: local_score, scale_direct, scale_diffuse
+     real(r8) :: top_weight, tree_gap, ratio, coefficient_total
+     real(r8) :: tree_abs_total, understory_abs_total
+     real(r8) :: incident_total
+     real(r8) :: desired_ground_direct, desired_ground_diffuse
+     real(r8) :: absorption_share, weighted_loss
+     real(r8) :: transmission_beam, transmission_total
+     real(r8) :: apar_direct_denom, apar_diffuse_denom
+     real(r8) :: apar_target_direct, apar_target_diffuse
+     real(r8) :: native_veg_direct, native_veg_diffuse
+     real(r8) :: mapped_apar
+
+     paired_topounit = .false.
+     tree_patch = .false.
+     understory_patch = .false.
+     pair_area = 0._r8
+     tree_area = 0._r8
+     tree_cover = 0._r8
+     tree_fabd = 0._r8
+     tree_fabi = 0._r8
+     tree_ftdd = 0._r8
+     tree_ftid = 0._r8
+     tree_ftii = 0._r8
+     tree_tau_beam = 0._r8
+     tree_tau_direct = 0._r8
+     tree_tau_diffuse = 0._r8
+     understory_area = 0._r8
+     understory_fabd = 0._r8
+     understory_fabi = 0._r8
+     understory_ftdd = 0._r8
+     understory_ftid = 0._r8
+     understory_ftii = 0._r8
+     understory_tau_beam = 0._r8
+     understory_tau_direct = 0._r8
+     understory_tau_diffuse = 0._r8
+     tree_abs_direct = 0._r8
+     tree_abs_diffuse = 0._r8
+     understory_abs_direct = 0._r8
+     understory_abs_diffuse = 0._r8
+     below_tree_direct = 0._r8
+     below_tree_diffuse_from_direct = 0._r8
+     below_tree_diffuse_from_diffuse = 0._r8
+     lower_direct = 0._r8
+     lower_diffuse_from_direct = 0._r8
+     lower_diffuse_from_diffuse = 0._r8
+     tree_denom_direct = 0._r8
+     tree_denom_diffuse = 0._r8
+     understory_denom_direct = 0._r8
+     understory_denom_diffuse = 0._r8
+     pair_tree_target_direct = 0._r8
+     pair_tree_target_diffuse = 0._r8
+     pair_tree_mapped_direct = 0._r8
+     pair_tree_mapped_diffuse = 0._r8
+     top_understory_mapped_direct = 0._r8
+     top_understory_mapped_diffuse = 0._r8
+     ground_target_direct = 0._r8
+     ground_target_diffuse = 0._r8
+     top_veg_abs_direct = 0._r8
+     top_veg_abs_diffuse = 0._r8
+     top_reflect_direct = 0._r8
+     top_reflect_diffuse = 0._r8
+     patch_veg_abs_direct = 0._r8
+     patch_veg_abs_diffuse = 0._r8
+     patch_ground_abs_direct = 0._r8
+     patch_ground_abs_diffuse = 0._r8
+     patch_reflect_direct = 0._r8
+     patch_reflect_diffuse = 0._r8
+
+     old_sabg = solarabs_vars%sabg_patch
+     old_sabg_snow = solarabs_vars%sabg_snow_patch
+     old_sabg_pen = solarabs_vars%sabg_pen_patch
+     solarabs_vars%mc_tree_abs_sw_patch = 0._r8
+     solarabs_vars%mc_understory_abs_sw_patch = 0._r8
+     solarabs_vars%mc_lower_abs_sw_patch = 0._r8
+     solarabs_vars%mc_lower_par_direct_patch = 0._r8
+     solarabs_vars%mc_lower_par_diffuse_patch = 0._r8
+     solarabs_vars%mc_apar_closure_patch = 0._r8
+     solarabs_vars%mc_sw_closure_patch = 0._r8
+
+     ! Identify exactly one lower and one upper active bog unit per gridcell.
+     do g = bounds%begg, bounds%endg
+        topounit_first = grc_pp%topi(g)
+        topounit_count = grc_pp%topf(g) - topounit_first + 1
+        if (topounit_count <= 0) cycle
+        call find_paired_bog_topounits(topounit_count, &
+             top_pp%active(topounit_first:grc_pp%topf(g)), &
+             top_pp%is_bog(topounit_first:grc_pp%topf(g)), &
+             top_pp%peat_depth(topounit_first:grc_pp%topf(g)) > 0._r8, &
+             top_pp%wtgcell(topounit_first:grc_pp%topf(g)), &
+             top_pp%elevation(topounit_first:grc_pp%topf(g)), &
+             pair_found, hollow_position, hummock_position)
+        if (.not. pair_found) cycle
+        paired_topounit(topounit_first+hollow_position-1) = .true.
+        paired_topounit(topounit_first+hummock_position-1) = .true.
+        pair_area(g) = top_pp%wtgcell(topounit_first+hollow_position-1) + &
+             top_pp%wtgcell(topounit_first+hummock_position-1)
+     end do
+
+     ! Build tree properties over the paired bog and low-vascular properties
+     ! over each receiving topounit. Nonvascular PFTs are lower-surface state,
+     ! not a second physical patch in the radiation solve.
+     do fp = 1, num_nourbanp
+        p = filter_nourbanp(fp)
+        t = veg_pp%topounit(p)
+        if (.not. paired_topounit(t) .or. veg_pp%wtgcell(p) <= 0._r8) cycle
+        g = veg_pp%gridcell(p)
+        tree_patch(p) = veg_vp%woody(veg_pp%itype(p)) == 1._r8 .and. &
+             index(trim(pftname(veg_pp%itype(p))), '_tree') > 0
+        understory_patch(p) = .not. tree_patch(p) .and. &
+             veg_pp%itype(p) > 0 .and. &
+             nint(veg_vp%nonvascular(veg_pp%itype(p))) == 0 .and. &
+             (canopystate_vars%elai_patch(p) + &
+             canopystate_vars%esai_patch(p) > eps)
+
+        if (tree_patch(p)) then
+           tree_area(g) = tree_area(g) + veg_pp%wtgcell(p)
+           do ib = 1, numrad
+              tree_fabd(g,ib) = tree_fabd(g,ib) + &
+                   veg_pp%wtgcell(p) * surfalb_vars%fabd_patch(p,ib)
+              tree_fabi(g,ib) = tree_fabi(g,ib) + &
+                   veg_pp%wtgcell(p) * surfalb_vars%fabi_patch(p,ib)
+              tree_ftdd(g,ib) = tree_ftdd(g,ib) + &
+                   veg_pp%wtgcell(p) * surfalb_vars%ftdd_patch(p,ib)
+              tree_ftid(g,ib) = tree_ftid(g,ib) + &
+                   veg_pp%wtgcell(p) * surfalb_vars%ftid_patch(p,ib)
+              tree_ftii(g,ib) = tree_ftii(g,ib) + &
+                   veg_pp%wtgcell(p) * surfalb_vars%ftii_patch(p,ib)
+              tree_tau_beam(g,ib) = tree_tau_beam(g,ib) - &
+                   veg_pp%wtgcell(p) * log(max(eps, min(1._r8, &
+                   surfalb_vars%ftdd_patch(p,ib))))
+              tree_tau_direct(g,ib) = tree_tau_direct(g,ib) - &
+                   veg_pp%wtgcell(p) * log(max(eps, min(1._r8, &
+                   surfalb_vars%ftdd_patch(p,ib) + &
+                   surfalb_vars%ftid_patch(p,ib))))
+              tree_tau_diffuse(g,ib) = tree_tau_diffuse(g,ib) - &
+                   veg_pp%wtgcell(p) * log(max(eps, min(1._r8, &
+                   surfalb_vars%ftii_patch(p,ib))))
+           end do
+        else if (understory_patch(p) .and. top_pp%wtgcell(t) > eps) then
+           top_weight = veg_pp%wtgcell(p) / top_pp%wtgcell(t)
+           understory_area(t) = understory_area(t) + top_weight
+           do ib = 1, numrad
+              understory_fabd(t,ib) = understory_fabd(t,ib) + &
+                   top_weight * surfalb_vars%fabd_patch(p,ib)
+              understory_fabi(t,ib) = understory_fabi(t,ib) + &
+                   top_weight * surfalb_vars%fabi_patch(p,ib)
+              understory_ftdd(t,ib) = understory_ftdd(t,ib) + &
+                   top_weight * surfalb_vars%ftdd_patch(p,ib)
+              understory_ftid(t,ib) = understory_ftid(t,ib) + &
+                   top_weight * surfalb_vars%ftid_patch(p,ib)
+              understory_ftii(t,ib) = understory_ftii(t,ib) + &
+                   top_weight * surfalb_vars%ftii_patch(p,ib)
+              understory_tau_beam(t,ib) = understory_tau_beam(t,ib) - &
+                   top_weight * log(max(eps, min(1._r8, &
+                   surfalb_vars%ftdd_patch(p,ib))))
+              understory_tau_direct(t,ib) = &
+                   understory_tau_direct(t,ib) - top_weight * &
+                   log(max(eps, min(1._r8, &
+                   surfalb_vars%ftdd_patch(p,ib) + &
+                   surfalb_vars%ftid_patch(p,ib))))
+              understory_tau_diffuse(t,ib) = &
+                   understory_tau_diffuse(t,ib) - top_weight * &
+                   log(max(eps, min(1._r8, &
+                   surfalb_vars%ftii_patch(p,ib))))
+           end do
+        end if
+     end do
+
+     ! Convert patch optical properties to conservative layer operators while
+     ! conserving leaf-area optical depth. Tree PFTs partition the prescribed
+     ! tree-covered fraction. The local vascular understory is spread across
+     ! the full topounit, so its patch LAI is diluted rather than duplicated.
+     do g = bounds%begg, bounds%endg
+        if (pair_area(g) <= eps .or. tree_area(g) <= eps) cycle
+        tree_cover(g) = max(0._r8, min(1._r8, &
+             1._r8 - bog_tree_gap_fraction))
+        tree_gap = 1._r8 - tree_cover(g)
+        do ib = 1, numrad
+           weighted_loss = max(0._r8, tree_area(g) - &
+                tree_ftdd(g,ib) - tree_ftid(g,ib))
+           absorption_share = min(1._r8, max(0._r8, &
+                tree_fabd(g,ib) / max(weighted_loss, eps)))
+           transmission_beam = exp(-tree_tau_beam(g,ib) / &
+                max(pair_area(g)*tree_cover(g), eps))
+           transmission_total = exp(-tree_tau_direct(g,ib) / &
+                max(pair_area(g)*tree_cover(g), eps))
+           tree_ftdd(g,ib) = tree_gap + tree_cover(g) * &
+                transmission_beam
+           tree_ftid(g,ib) = tree_cover(g) * &
+                max(0._r8, transmission_total-transmission_beam)
+           tree_fabd(g,ib) = absorption_share * tree_cover(g) * &
+                (1._r8-transmission_total)
+
+           weighted_loss = max(0._r8, tree_area(g)-tree_ftii(g,ib))
+           absorption_share = min(1._r8, max(0._r8, &
+                tree_fabi(g,ib) / max(weighted_loss, eps)))
+           transmission_total = exp(-tree_tau_diffuse(g,ib) / &
+                max(pair_area(g)*tree_cover(g), eps))
+           tree_ftii(g,ib) = tree_gap + tree_cover(g) * &
+                transmission_total
+           tree_fabi(g,ib) = absorption_share * tree_cover(g) * &
+                (1._r8-transmission_total)
+
+           ! The legacy two-stream coefficients include radiation returned
+           ! from the underlying ground. They therefore cannot be stacked as
+           ! independent canopy layers without first removing any effective
+           ! gain. Retain their absorption/transmission proportions but
+           ! normalize each incident stream to a conservative layer operator;
+           ! the remaining fraction is reflected by the combined column.
+           tree_fabd(g,ib) = max(0._r8, tree_fabd(g,ib))
+           tree_ftdd(g,ib) = max(0._r8, tree_ftdd(g,ib))
+           tree_ftid(g,ib) = max(0._r8, tree_ftid(g,ib))
+           coefficient_total = tree_fabd(g,ib) + tree_ftdd(g,ib) + &
+                tree_ftid(g,ib)
+           if (coefficient_total > 1._r8) then
+              tree_fabd(g,ib) = tree_fabd(g,ib) / coefficient_total
+              tree_ftdd(g,ib) = tree_ftdd(g,ib) / coefficient_total
+              tree_ftid(g,ib) = tree_ftid(g,ib) / coefficient_total
+           end if
+           tree_fabi(g,ib) = max(0._r8, tree_fabi(g,ib))
+           tree_ftii(g,ib) = max(0._r8, tree_ftii(g,ib))
+           coefficient_total = tree_fabi(g,ib) + tree_ftii(g,ib)
+           if (coefficient_total > 1._r8) then
+              tree_fabi(g,ib) = tree_fabi(g,ib) / coefficient_total
+              tree_ftii(g,ib) = tree_ftii(g,ib) / coefficient_total
+           end if
+        end do
+     end do
+     do t = bounds%begt, bounds%endt
+        if (.not. paired_topounit(t)) cycle
+        understory_area(t) = max(0._r8, min(1._r8, understory_area(t)))
+        do ib = 1, numrad
+           if (understory_area(t) <= eps) then
+              understory_fabd(t,ib) = 0._r8
+              understory_fabi(t,ib) = 0._r8
+              understory_ftdd(t,ib) = 1._r8
+              understory_ftid(t,ib) = 0._r8
+              understory_ftii(t,ib) = 1._r8
+              cycle
+           end if
+           weighted_loss = max(0._r8, understory_area(t) - &
+                understory_ftdd(t,ib) - understory_ftid(t,ib))
+           absorption_share = min(1._r8, max(0._r8, &
+                understory_fabd(t,ib) / max(weighted_loss, eps)))
+           transmission_beam = exp(-understory_tau_beam(t,ib))
+           transmission_total = exp(-understory_tau_direct(t,ib))
+           understory_ftdd(t,ib) = transmission_beam
+           understory_ftid(t,ib) = max(0._r8, &
+                transmission_total-transmission_beam)
+           understory_fabd(t,ib) = absorption_share * &
+                (1._r8-transmission_total)
+
+           weighted_loss = max(0._r8, understory_area(t) - &
+                understory_ftii(t,ib))
+           absorption_share = min(1._r8, max(0._r8, &
+                understory_fabi(t,ib) / max(weighted_loss, eps)))
+           transmission_total = exp(-understory_tau_diffuse(t,ib))
+           understory_ftii(t,ib) = transmission_total
+           understory_fabi(t,ib) = absorption_share * &
+                (1._r8-transmission_total)
+           understory_fabd(t,ib) = max(0._r8, understory_fabd(t,ib))
+           understory_ftdd(t,ib) = max(0._r8, understory_ftdd(t,ib))
+           understory_ftid(t,ib) = max(0._r8, understory_ftid(t,ib))
+           coefficient_total = understory_fabd(t,ib) + &
+                understory_ftdd(t,ib) + understory_ftid(t,ib)
+           if (coefficient_total > 1._r8) then
+              understory_fabd(t,ib) = understory_fabd(t,ib) / &
+                   coefficient_total
+              understory_ftdd(t,ib) = understory_ftdd(t,ib) / &
+                   coefficient_total
+              understory_ftid(t,ib) = understory_ftid(t,ib) / &
+                   coefficient_total
+           end if
+           understory_fabi(t,ib) = max(0._r8, understory_fabi(t,ib))
+           understory_ftii(t,ib) = max(0._r8, understory_ftii(t,ib))
+           coefficient_total = understory_fabi(t,ib) + &
+                understory_ftii(t,ib)
+           if (coefficient_total > 1._r8) then
+              understory_fabi(t,ib) = understory_fabi(t,ib) / &
+                   coefficient_total
+              understory_ftii(t,ib) = understory_ftii(t,ib) / &
+                   coefficient_total
+           end if
+        end do
+     end do
+
+     ! Downward transfer, retaining direct and diffuse source attribution.
+     do t = bounds%begt, bounds%endt
+        if (.not. paired_topounit(t)) cycle
+        g = top_pp%gridcell(t)
+        do ib = 1, numrad
+           incident_direct = max(0._r8, top_af%solad(t,ib))
+           incident_diffuse = max(0._r8, top_af%solai(t,ib))
+
+           tree_abs_direct(t,ib) = tree_fabd(g,ib) * incident_direct
+           tree_abs_diffuse(t,ib) = tree_fabi(g,ib) * incident_diffuse
+           below_tree_direct(t,ib) = tree_ftdd(g,ib) * incident_direct
+           below_tree_diffuse_from_direct(t,ib) = &
+                tree_ftid(g,ib) * incident_direct
+           below_tree_diffuse_from_diffuse(t,ib) = &
+                tree_ftii(g,ib) * incident_diffuse
+
+           understory_abs_direct(t,ib) = &
+                understory_fabd(t,ib) * below_tree_direct(t,ib) + &
+                understory_fabi(t,ib) * &
+                below_tree_diffuse_from_direct(t,ib)
+           understory_abs_diffuse(t,ib) = &
+                understory_fabi(t,ib) * &
+                below_tree_diffuse_from_diffuse(t,ib)
+           lower_direct(t,ib) = understory_ftdd(t,ib) * &
+                below_tree_direct(t,ib)
+           lower_diffuse_from_direct(t,ib) = &
+                understory_ftid(t,ib) * below_tree_direct(t,ib) + &
+                understory_ftii(t,ib) * &
+                below_tree_diffuse_from_direct(t,ib)
+           lower_diffuse_from_diffuse(t,ib) = &
+                understory_ftii(t,ib) * &
+                below_tree_diffuse_from_diffuse(t,ib)
+           pair_tree_target_direct(g,ib) = pair_tree_target_direct(g,ib) + &
+                top_pp%wtgcell(t) / max(pair_area(g),eps) * &
+                tree_abs_direct(t,ib)
+           pair_tree_target_diffuse(g,ib) = pair_tree_target_diffuse(g,ib) + &
+                top_pp%wtgcell(t) / max(pair_area(g),eps) * &
+                tree_abs_diffuse(t,ib)
+        end do
+     end do
+
+     ! Tree absorption is represented on the tree PFT patches. The tree canopy
+     ! is one physical layer spanning the hummock/hollow pair, so normalize it
+     ! once over every active tree donor in the pair. Shrub and other vascular
+     ! understory absorption remains normalized within its receiving topounit.
+     do fp = 1, num_nourbanp
+        p = filter_nourbanp(fp)
+        t = veg_pp%topounit(p)
+        if (.not. paired_topounit(t)) cycle
+        g = veg_pp%gridcell(p)
+        top_weight = veg_pp%wtgcell(p) / max(top_pp%wtgcell(t), eps)
+        do ib = 1, numrad
+           if (tree_patch(p)) then
+              tree_denom_direct(g,ib) = tree_denom_direct(g,ib) + &
+                   veg_pp%wtgcell(p) / max(pair_area(g),eps) * &
+                   max(0._r8, top_af%solad(t,ib)) * &
+                   surfalb_vars%fabd_patch(p,ib)
+              tree_denom_diffuse(g,ib) = tree_denom_diffuse(g,ib) + &
+                   veg_pp%wtgcell(p) / max(pair_area(g),eps) * &
+                   max(0._r8, top_af%solai(t,ib)) * &
+                   surfalb_vars%fabi_patch(p,ib)
+           else if (understory_patch(p)) then
+              local_score = surfalb_vars%fabd_patch(p,ib) * &
+                   below_tree_direct(t,ib) + &
+                   surfalb_vars%fabi_patch(p,ib) * &
+                   below_tree_diffuse_from_direct(t,ib)
+              understory_denom_direct(t,ib) = &
+                   understory_denom_direct(t,ib) + top_weight * local_score
+              local_score = surfalb_vars%fabi_patch(p,ib) * &
+                   below_tree_diffuse_from_diffuse(t,ib)
+              understory_denom_diffuse(t,ib) = &
+                   understory_denom_diffuse(t,ib) + top_weight * local_score
+           end if
+        end do
+     end do
+
+     do fp = 1, num_nourbanp
+        p = filter_nourbanp(fp)
+        t = veg_pp%topounit(p)
+        if (.not. paired_topounit(t)) cycle
+        g = veg_pp%gridcell(p)
+        do ib = 1, numrad
+           if (tree_patch(p)) then
+              local_score = max(0._r8, top_af%solad(t,ib)) * &
+                   surfalb_vars%fabd_patch(p,ib)
+              if (tree_denom_direct(g,ib) > eps) then
+                 patch_veg_abs_direct(p,ib) = pair_tree_target_direct(g,ib) * &
+                      local_score / tree_denom_direct(g,ib)
+              end if
+              local_score = max(0._r8, top_af%solai(t,ib)) * &
+                   surfalb_vars%fabi_patch(p,ib)
+              if (tree_denom_diffuse(g,ib) > eps) then
+                 patch_veg_abs_diffuse(p,ib) = pair_tree_target_diffuse(g,ib) * &
+                      local_score / tree_denom_diffuse(g,ib)
+              end if
+           else if (understory_patch(p)) then
+              local_score = surfalb_vars%fabd_patch(p,ib) * &
+                   below_tree_direct(t,ib) + &
+                   surfalb_vars%fabi_patch(p,ib) * &
+                   below_tree_diffuse_from_direct(t,ib)
+              if (understory_denom_direct(t,ib) > eps) then
+                 patch_veg_abs_direct(p,ib) = &
+                      understory_abs_direct(t,ib) * local_score / &
+                      understory_denom_direct(t,ib)
+              end if
+              local_score = surfalb_vars%fabi_patch(p,ib) * &
+                   below_tree_diffuse_from_diffuse(t,ib)
+              if (understory_denom_diffuse(t,ib) > eps) then
+                 patch_veg_abs_diffuse(p,ib) = &
+                      understory_abs_diffuse(t,ib) * local_score / &
+                      understory_denom_diffuse(t,ib)
+              end if
+           end if
+        end do
+     end do
+
+     ! The overlapping tree/understory representation is mapped back onto
+     ! ELM's disjoint host patches for their individual energy solves. The
+     ! mapped patch fluxes are densities per unit host-patch area, so an
+     ! individual patch can absorb more than the radiation incident per unit
+     ! topounit area. That is the expected consequence of representing a
+     ! vertically overlapping canopy with disjoint biological patches. The
+     ! conserved quantities are therefore the pair-area tree budget and the
+     ! topounit-area understory budgets, not separate budgets on host patches.
+     do fp = 1, num_nourbanp
+        p = filter_nourbanp(fp)
+        t = veg_pp%topounit(p)
+        if (.not. paired_topounit(t) .or. top_pp%wtgcell(t) <= eps) cycle
+        c = veg_pp%column(p)
+        g = veg_pp%gridcell(p)
+        top_weight = veg_pp%wtgcell(p) / top_pp%wtgcell(t)
+        do ib = 1, numrad
+           incident_direct = max(0._r8, top_af%solad(t,ib))
+           incident_diffuse = max(0._r8, top_af%solai(t,ib))
+           desired_ground_direct = lower_direct(t,ib) * &
+                (1._r8-surfalb_vars%albgrd_col(c,ib)) + &
+                lower_diffuse_from_direct(t,ib) * &
+                (1._r8-surfalb_vars%albgri_col(c,ib))
+           desired_ground_diffuse = lower_diffuse_from_diffuse(t,ib) * &
+                (1._r8-surfalb_vars%albgri_col(c,ib))
+           patch_ground_abs_direct(p,ib) = desired_ground_direct
+           patch_ground_abs_diffuse(p,ib) = desired_ground_diffuse
+           ground_target_direct(t,ib) = ground_target_direct(t,ib) + &
+                top_weight * desired_ground_direct
+           ground_target_diffuse(t,ib) = ground_target_diffuse(t,ib) + &
+                top_weight * desired_ground_diffuse
+           top_veg_abs_direct(t,ib) = top_veg_abs_direct(t,ib) + &
+                top_weight * patch_veg_abs_direct(p,ib)
+           top_veg_abs_diffuse(t,ib) = top_veg_abs_diffuse(t,ib) + &
+                top_weight * patch_veg_abs_diffuse(p,ib)
+           if (tree_patch(p)) then
+              pair_tree_mapped_direct(g,ib) = pair_tree_mapped_direct(g,ib) + &
+                   veg_pp%wtgcell(p) / max(pair_area(g),eps) * &
+                   patch_veg_abs_direct(p,ib)
+              pair_tree_mapped_diffuse(g,ib) = pair_tree_mapped_diffuse(g,ib) + &
+                   veg_pp%wtgcell(p) / max(pair_area(g),eps) * &
+                   patch_veg_abs_diffuse(p,ib)
+           else if (understory_patch(p)) then
+              top_understory_mapped_direct(t,ib) = &
+                   top_understory_mapped_direct(t,ib) + &
+                   top_weight * patch_veg_abs_direct(p,ib)
+              top_understory_mapped_diffuse(t,ib) = &
+                   top_understory_mapped_diffuse(t,ib) + &
+                   top_weight * patch_veg_abs_diffuse(p,ib)
+           end if
+        end do
+     end do
+
+     ! The local understory must close within each topounit. Tree absorption
+     ! closes over the complete physical pair and may be carried by a donor in
+     ! the other topounit when a local tree PFT has no leaf or stem area.
+     do t = bounds%begt, bounds%endt
+        if (.not. paired_topounit(t)) cycle
+        do ib = 1, numrad
+           if (abs(top_understory_mapped_direct(t,ib) - &
+                understory_abs_direct(t,ib)) > &
+                radiation_tolerance .or. &
+                abs(top_understory_mapped_diffuse(t,ib) - &
+                understory_abs_diffuse(t,ib)) > &
+                radiation_tolerance) then
+              g = top_pp%gridcell(t)
+              write(iulog,*) 'paired-bog local understory absorption closure failure'
+              write(iulog,*) ' gridcell, topounit, radiation band = ', g, t, ib
+              write(iulog,*) ' incident direct, diffuse = ', &
+                   max(0._r8, top_af%solad(t,ib)), &
+                   max(0._r8, top_af%solai(t,ib))
+              write(iulog,*) ' understory targets direct, diffuse = ', &
+                   understory_abs_direct(t,ib), understory_abs_diffuse(t,ib)
+              write(iulog,*) ' understory mapped direct, diffuse = ', &
+                   top_understory_mapped_direct(t,ib), &
+                   top_understory_mapped_diffuse(t,ib)
+              write(iulog,*) ' residual direct, diffuse = ', &
+                   top_understory_mapped_direct(t,ib) - &
+                   understory_abs_direct(t,ib), &
+                   top_understory_mapped_diffuse(t,ib) - &
+                   understory_abs_diffuse(t,ib)
+              write(iulog,*) ' understory denominators direct, diffuse = ', &
+                   understory_denom_direct(t,ib), &
+                   understory_denom_diffuse(t,ib)
+              write(iulog,*) ' paired patches: patch, topounit, pft, ', &
+                   'tree, understory, wt_top, ELAI, ESAI, fabd, fabi'
+              do fp = 1, num_nourbanp
+                 p = filter_nourbanp(fp)
+                 if (veg_pp%gridcell(p) /= g) cycle
+                 if (.not. paired_topounit(veg_pp%topounit(p))) cycle
+                 write(iulog,*) p, veg_pp%topounit(p), &
+                      veg_pp%itype(p), trim(pftname(veg_pp%itype(p))), &
+                      tree_patch(p), understory_patch(p), &
+                      veg_pp%wtgcell(p) / &
+                      max(top_pp%wtgcell(veg_pp%topounit(p)), eps), &
+                      canopystate_vars%elai_patch(p), &
+                      canopystate_vars%esai_patch(p), &
+                      surfalb_vars%fabd_patch(p,ib), &
+                      surfalb_vars%fabi_patch(p,ib)
+              end do
+              call endrun('paired-bog understory mapping does not conserve local absorption')
+           end if
+           incident_direct = max(0._r8, top_af%solad(t,ib))
+           incident_diffuse = max(0._r8, top_af%solai(t,ib))
+           top_reflect_direct(t,ib) = incident_direct - &
+                tree_abs_direct(t,ib) - understory_abs_direct(t,ib) - &
+                ground_target_direct(t,ib)
+           top_reflect_diffuse(t,ib) = incident_diffuse - &
+                tree_abs_diffuse(t,ib) - understory_abs_diffuse(t,ib) - &
+                ground_target_diffuse(t,ib)
+           if (top_reflect_direct(t,ib) < -radiation_tolerance .or. &
+                top_reflect_diffuse(t,ib) < -radiation_tolerance) then
+              write(iulog,*) 'paired-bog negative topounit reflection: t,band=', &
+                   t, ib
+              write(iulog,*) ' direct incident,veg,ground,reflect=', &
+                   incident_direct, tree_abs_direct(t,ib) + &
+                   understory_abs_direct(t,ib), &
+                   ground_target_direct(t,ib), top_reflect_direct(t,ib)
+              write(iulog,*) ' diffuse incident,veg,ground,reflect=', &
+                   incident_diffuse, tree_abs_diffuse(t,ib) + &
+                   understory_abs_diffuse(t,ib), &
+                   ground_target_diffuse(t,ib), top_reflect_diffuse(t,ib)
+              call endrun('paired-bog layered radiation produced negative topounit reflection')
+           end if
+           top_reflect_direct(t,ib) = max(0._r8, &
+                top_reflect_direct(t,ib))
+           top_reflect_diffuse(t,ib) = max(0._r8, &
+                top_reflect_diffuse(t,ib))
+        end do
+     end do
+
+     do g = bounds%begg, bounds%endg
+        if (pair_area(g) <= eps) cycle
+        do ib = 1, numrad
+           if (abs(pair_tree_mapped_direct(g,ib) - &
+                pair_tree_target_direct(g,ib)) > radiation_tolerance .or. &
+                abs(pair_tree_mapped_diffuse(g,ib) - &
+                pair_tree_target_diffuse(g,ib)) > radiation_tolerance) then
+              write(iulog,*) 'paired-bog tree absorption closure failure'
+              write(iulog,*) ' gridcell, radiation band = ', g, ib
+              write(iulog,*) ' pair tree targets direct, diffuse = ', &
+                   pair_tree_target_direct(g,ib), pair_tree_target_diffuse(g,ib)
+              write(iulog,*) ' pair tree mapped direct, diffuse = ', &
+                   pair_tree_mapped_direct(g,ib), pair_tree_mapped_diffuse(g,ib)
+              write(iulog,*) ' pair tree denominators direct, diffuse = ', &
+                   tree_denom_direct(g,ib), tree_denom_diffuse(g,ib)
+              call endrun('paired-bog tree mapping does not conserve pair absorption')
+           end if
+        end do
+     end do
+
+     ! Replace patch radiation consistently for host photosynthesis, leaf
+     ! energy, lower-surface energy, reflection, and exported albedo.
+     do fp = 1, num_nourbanp
+        p = filter_nourbanp(fp)
+        t = veg_pp%topounit(p)
+        if (.not. paired_topounit(t)) cycle
+        c = veg_pp%column(p)
+
+        solarabs_vars%sabv_patch(p) = 0._r8
+        solarabs_vars%sabg_patch(p) = 0._r8
+        solarabs_vars%sabg_soil_patch(p) = 0._r8
+        solarabs_vars%sabg_snow_patch(p) = 0._r8
+        solarabs_vars%fsa_patch(p) = 0._r8
+
+        do ib = 1, numrad
+           incident_direct = max(0._r8, top_af%solad(t,ib))
+           incident_diffuse = max(0._r8, top_af%solai(t,ib))
+
+           ! Reflection is a common topounit boundary flux. Assigning the
+           ! same value to every disjoint host patch preserves its weighted
+           ! mean while vegetation absorption remains attached to the PFT
+           ! that owns the biological energy and photosynthesis response.
+           patch_reflect_direct(p,ib) = top_reflect_direct(t,ib)
+           patch_reflect_diffuse(p,ib) = top_reflect_diffuse(t,ib)
+
+           if (incident_direct > eps) then
+              surfalb_vars%albd_patch(p,ib) = &
+                   patch_reflect_direct(p,ib) / incident_direct
+           else
+              surfalb_vars%albd_patch(p,ib) = 1._r8
+           end if
+           if (incident_diffuse > eps) then
+              surfalb_vars%albi_patch(p,ib) = &
+                   patch_reflect_diffuse(p,ib) / incident_diffuse
+           else
+              surfalb_vars%albi_patch(p,ib) = 1._r8
+           end if
+
+           solarabs_vars%sabv_patch(p) = solarabs_vars%sabv_patch(p) + &
+                patch_veg_abs_direct(p,ib) + patch_veg_abs_diffuse(p,ib)
+           solarabs_vars%sabg_patch(p) = solarabs_vars%sabg_patch(p) + &
+                patch_ground_abs_direct(p,ib) + patch_ground_abs_diffuse(p,ib)
+           solarabs_vars%sabg_soil_patch(p) = &
+                solarabs_vars%sabg_soil_patch(p) + lower_direct(t,ib) * &
+                (1._r8-surfalb_vars%albsod_col(c,ib)) + &
+                (lower_diffuse_from_direct(t,ib) + &
+                lower_diffuse_from_diffuse(t,ib)) * &
+                (1._r8-surfalb_vars%albsoi_col(c,ib))
+           solarabs_vars%sabg_snow_patch(p) = &
+                solarabs_vars%sabg_snow_patch(p) + lower_direct(t,ib) * &
+                (1._r8-surfalb_vars%albsnd_hst_col(c,ib)) + &
+                (lower_diffuse_from_direct(t,ib) + &
+                lower_diffuse_from_diffuse(t,ib)) * &
+                (1._r8-surfalb_vars%albsni_hst_col(c,ib))
+        end do
+
+        if (col_pp%snl(c) == 0) then
+           solarabs_vars%sabg_soil_patch(p) = solarabs_vars%sabg_patch(p)
+           solarabs_vars%sabg_snow_patch(p) = solarabs_vars%sabg_patch(p)
+        end if
+        solarabs_vars%fsa_patch(p) = solarabs_vars%sabv_patch(p) + &
+             solarabs_vars%sabg_patch(p)
+        solarabs_vars%fsa_r_patch(p) = solarabs_vars%fsa_patch(p)
+        solarabs_vars%fsr_patch(p) = sum(patch_reflect_direct(p,:)) + &
+             sum(patch_reflect_diffuse(p,:))
+
+        solarabs_vars%fsr_vis_d_patch(p) = patch_reflect_direct(p,1)
+        solarabs_vars%fsr_vis_i_patch(p) = patch_reflect_diffuse(p,1)
+        solarabs_vars%fsr_nir_d_patch(p) = patch_reflect_direct(p,2)
+        solarabs_vars%fsr_nir_i_patch(p) = patch_reflect_diffuse(p,2)
+        surfrad_vars%fsr_vis_d_patch(p) = patch_reflect_direct(p,1)
+        surfrad_vars%fsr_vis_i_patch(p) = patch_reflect_diffuse(p,1)
+
+        ! Preserve the existing snow-layer absorption shape while replacing
+        ! its total with the multilayer lower-boundary shortwave.
+        if (old_sabg_snow(p) > eps) then
+           ratio = solarabs_vars%sabg_snow_patch(p) / old_sabg_snow(p)
+           solarabs_vars%sabg_lyr_patch(p,:) = &
+                solarabs_vars%sabg_lyr_patch(p,:) * ratio
+        else
+           solarabs_vars%sabg_lyr_patch(p,:) = 0._r8
+           solarabs_vars%sabg_lyr_patch(p,col_pp%snl(c)+1) = &
+                solarabs_vars%sabg_snow_patch(p)
+        end if
+        if (old_sabg(p) > eps) then
+           solarabs_vars%sabg_pen_patch(p) = old_sabg_pen(p) * &
+                solarabs_vars%sabg_patch(p) / old_sabg(p)
+        else
+           solarabs_vars%sabg_pen_patch(p) = 0._r8
+        end if
+
+        ! Rebuild visible leaf APAR before Photosynthesis consumes it. Total
+        ! vegetation absorption includes stems, whereas APAR is a leaf flux.
+        ! Scale the native leaf profile by the patch's redistributed total
+        ! vegetation absorption; this preserves the native leaf/stem split.
+        apar_target_direct = 0._r8
+        apar_target_diffuse = 0._r8
+        if (tree_patch(p)) then
+           apar_direct_denom = 0._r8
+           apar_diffuse_denom = 0._r8
+           do iv = 1, surfalb_vars%nrad_patch(p)
+              apar_direct_denom = apar_direct_denom + &
+                   max(0._r8, top_af%solad(t,1)) * &
+                   (surfalb_vars%fabd_sun_z_patch(p,iv) * &
+                   canopystate_vars%laisun_z_patch(p,iv) + &
+                   surfalb_vars%fabd_sha_z_patch(p,iv) * &
+                   canopystate_vars%laisha_z_patch(p,iv))
+              apar_diffuse_denom = apar_diffuse_denom + &
+                   max(0._r8, top_af%solai(t,1)) * &
+                   (surfalb_vars%fabi_sun_z_patch(p,iv) * &
+                   canopystate_vars%laisun_z_patch(p,iv) + &
+                   surfalb_vars%fabi_sha_z_patch(p,iv) * &
+                   canopystate_vars%laisha_z_patch(p,iv))
+           end do
+           scale_direct = 0._r8
+           scale_diffuse = 0._r8
+           native_veg_direct = max(0._r8, top_af%solad(t,1)) * &
+                surfalb_vars%fabd_patch(p,1)
+           native_veg_diffuse = max(0._r8, top_af%solai(t,1)) * &
+                surfalb_vars%fabi_patch(p,1)
+           if (native_veg_direct > eps) scale_direct = &
+                patch_veg_abs_direct(p,1) / native_veg_direct
+           if (native_veg_diffuse > eps) scale_diffuse = &
+                patch_veg_abs_diffuse(p,1) / native_veg_diffuse
+           apar_target_direct = scale_direct * apar_direct_denom
+           apar_target_diffuse = scale_diffuse * apar_diffuse_denom
+           do iv = 1, surfalb_vars%nrad_patch(p)
+              solarabs_vars%parsun_z_patch(p,iv) = scale_direct * &
+                   max(0._r8, top_af%solad(t,1)) * &
+                   surfalb_vars%fabd_sun_z_patch(p,iv) + scale_diffuse * &
+                   max(0._r8, top_af%solai(t,1)) * &
+                   surfalb_vars%fabi_sun_z_patch(p,iv)
+              solarabs_vars%parsha_z_patch(p,iv) = scale_direct * &
+                   max(0._r8, top_af%solad(t,1)) * &
+                   surfalb_vars%fabd_sha_z_patch(p,iv) + scale_diffuse * &
+                   max(0._r8, top_af%solai(t,1)) * &
+                   surfalb_vars%fabi_sha_z_patch(p,iv)
+           end do
+        else if (understory_patch(p)) then
+           ! The topounit understory operator is constructed from area-weighted
+           ! optical depth above. Map its conserved visible absorption back to
+           ! the disjoint biological patch while retaining the patch's existing
+           ! sunlit/shaded vertical shape.
+           apar_direct_denom = 0._r8
+           apar_diffuse_denom = 0._r8
+           do iv = 1, surfalb_vars%nrad_patch(p)
+              apar_direct_denom = apar_direct_denom + &
+                   below_tree_direct(t,1) * &
+                   (surfalb_vars%fabd_sun_z_patch(p,iv) * &
+                   canopystate_vars%laisun_z_patch(p,iv) + &
+                   surfalb_vars%fabd_sha_z_patch(p,iv) * &
+                   canopystate_vars%laisha_z_patch(p,iv)) + &
+                   below_tree_diffuse_from_direct(t,1) * &
+                   (surfalb_vars%fabi_sun_z_patch(p,iv) * &
+                   canopystate_vars%laisun_z_patch(p,iv) + &
+                   surfalb_vars%fabi_sha_z_patch(p,iv) * &
+                   canopystate_vars%laisha_z_patch(p,iv))
+              apar_diffuse_denom = apar_diffuse_denom + &
+                   below_tree_diffuse_from_diffuse(t,1) * &
+                   (surfalb_vars%fabi_sun_z_patch(p,iv) * &
+                   canopystate_vars%laisun_z_patch(p,iv) + &
+                   surfalb_vars%fabi_sha_z_patch(p,iv) * &
+                   canopystate_vars%laisha_z_patch(p,iv))
+           end do
+           scale_direct = 0._r8
+           scale_diffuse = 0._r8
+           native_veg_direct = below_tree_direct(t,1) * &
+                surfalb_vars%fabd_patch(p,1) + &
+                below_tree_diffuse_from_direct(t,1) * &
+                surfalb_vars%fabi_patch(p,1)
+           native_veg_diffuse = below_tree_diffuse_from_diffuse(t,1) * &
+                surfalb_vars%fabi_patch(p,1)
+           if (native_veg_direct > eps) scale_direct = &
+                patch_veg_abs_direct(p,1) / native_veg_direct
+           if (native_veg_diffuse > eps) scale_diffuse = &
+                patch_veg_abs_diffuse(p,1) / native_veg_diffuse
+           apar_target_direct = scale_direct * apar_direct_denom
+           apar_target_diffuse = scale_diffuse * apar_diffuse_denom
+           do iv = 1, surfalb_vars%nrad_patch(p)
+              solarabs_vars%parsun_z_patch(p,iv) = scale_direct * &
+                   (below_tree_direct(t,1) * &
+                   surfalb_vars%fabd_sun_z_patch(p,iv) + &
+                   below_tree_diffuse_from_direct(t,1) * &
+                   surfalb_vars%fabi_sun_z_patch(p,iv)) + &
+                   scale_diffuse * below_tree_diffuse_from_diffuse(t,1) * &
+                   surfalb_vars%fabi_sun_z_patch(p,iv)
+              solarabs_vars%parsha_z_patch(p,iv) = scale_direct * &
+                   (below_tree_direct(t,1) * &
+                   surfalb_vars%fabd_sha_z_patch(p,iv) + &
+                   below_tree_diffuse_from_direct(t,1) * &
+                   surfalb_vars%fabi_sha_z_patch(p,iv)) + &
+                   scale_diffuse * below_tree_diffuse_from_diffuse(t,1) * &
+                   surfalb_vars%fabi_sha_z_patch(p,iv)
+           end do
+        else
+           do iv = 1, surfalb_vars%nrad_patch(p)
+              solarabs_vars%parsun_z_patch(p,iv) = 0._r8
+              solarabs_vars%parsha_z_patch(p,iv) = 0._r8
+           end do
+        end if
+
+        mapped_apar = sum(solarabs_vars%parsun_z_patch(p,1:surfalb_vars%nrad_patch(p)) * &
+             canopystate_vars%laisun_z_patch(p,1:surfalb_vars%nrad_patch(p))) + &
+             sum(solarabs_vars%parsha_z_patch(p,1:surfalb_vars%nrad_patch(p)) * &
+             canopystate_vars%laisha_z_patch(p,1:surfalb_vars%nrad_patch(p)))
+        if (tree_patch(p) .or. understory_patch(p)) then
+           solarabs_vars%mc_apar_closure_patch(p) = mapped_apar - &
+                apar_target_direct - apar_target_diffuse
+           if (abs(solarabs_vars%mc_apar_closure_patch(p)) > radiation_tolerance) then
+              call endrun('paired-bog mapped APAR does not conserve visible vegetation absorption')
+           end if
+        end if
+
+        tree_abs_total = sum(tree_abs_direct(t,:)) + &
+             sum(tree_abs_diffuse(t,:))
+        understory_abs_total = sum(understory_abs_direct(t,:)) + &
+             sum(understory_abs_diffuse(t,:))
+        solarabs_vars%mc_tree_abs_sw_patch(p) = tree_abs_total
+        solarabs_vars%mc_understory_abs_sw_patch(p) = understory_abs_total
+        solarabs_vars%mc_lower_abs_sw_patch(p) = solarabs_vars%sabg_patch(p)
+        solarabs_vars%mc_lower_par_direct_patch(p) = lower_direct(t,1)
+        solarabs_vars%mc_lower_par_diffuse_patch(p) = &
+             lower_diffuse_from_direct(t,1) + &
+             lower_diffuse_from_diffuse(t,1)
+        incident_total = sum(max(0._r8, top_af%solad(t,:))) + &
+             sum(max(0._r8, top_af%solai(t,:)))
+        solarabs_vars%mc_sw_closure_patch(p) = &
+             sum(tree_abs_direct(t,:) + tree_abs_diffuse(t,:) + &
+             understory_abs_direct(t,:) + understory_abs_diffuse(t,:) + &
+             ground_target_direct(t,:) + ground_target_diffuse(t,:) + &
+             top_reflect_direct(t,:) + top_reflect_diffuse(t,:)) - &
+             incident_total
+     end do
+
+   end subroutine ApplyPairedBogLayeredRadiation
 
 !------------------------------------------------------------------------------
 
@@ -932,14 +1832,10 @@ contains
 
       ! local variables
       integer           :: fp                         ! non-urban filter patch index
-      integer           :: p, p_shrub                 ! patch indices
-      integer           :: fp_shrub                   ! shrub filter index
+      integer           :: p                          ! patch index
       integer           :: t                          ! topounit index
       integer           :: iv                         ! canopy layer index
       integer,parameter :: ipar = 1                   ! The band index for PAR
-      real(r8)          :: shrub_lai                  ! area-weighted shrub LAI in this topounit
-      real(r8)          :: transmission               ! PAR transmitted through shrubs
-      real(r8), parameter :: shrub_extinction = 0.5_r8
 
       associate(   &
             tlai_z      => surfalb_vars%tlai_z_patch,     & ! tlai increment for canopy layer
@@ -964,24 +1860,6 @@ contains
 
            p = filter_nourbanp(fp)
            t = veg_pp%topounit(p)
-
-           transmission = 1._r8
-           if (use_shrub_moss_shading .and. &
-                nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
-              shrub_lai = 0._r8
-              do fp_shrub = 1, num_nourbanp
-                 p_shrub = filter_nourbanp(fp_shrub)
-                 if (veg_pp%topounit(p_shrub) == t .and. &
-                      veg_pp%column(p_shrub) == veg_pp%column(p) .and. &
-                      (nint(veg_vp%woody(veg_pp%itype(p_shrub))) == 2 .or. &
-                       veg_pp%itype(p_shrub) == npeat_nbrdlf_dcd_brl_shrub)) then
-                    ! The peatland shrub is named explicitly in the 22-PFT
-                    ! parameter file, whose woody flag is only binary.
-                    shrub_lai = shrub_lai + elai(p_shrub) * veg_pp%wtcol(p_shrub)
-                 end if
-              end do
-              transmission = exp(-shrub_extinction * shrub_lai)
-           end if
 
            do iv = 1, nrad(p)
               parsun_z(p,iv) = 0._r8
@@ -1014,10 +1892,10 @@ contains
            ! are canopy integrated so that layer values equal big leaf values.
 
            do iv = 1, nrad(p)
-              parsun_z(p,iv) = transmission * (forc_solad(t,ipar)*fabd_sun_z(p,iv) + &
-                   forc_solai(t,ipar)*fabi_sun_z(p,iv))
-              parsha_z(p,iv) = transmission * (forc_solad(t,ipar)*fabd_sha_z(p,iv) + &
-                   forc_solai(t,ipar)*fabi_sha_z(p,iv))
+              parsun_z(p,iv) = forc_solad(t,ipar)*fabd_sun_z(p,iv) + &
+                   forc_solai(t,ipar)*fabi_sun_z(p,iv)
+              parsha_z(p,iv) = forc_solad(t,ipar)*fabd_sha_z(p,iv) + &
+                   forc_solai(t,ipar)*fabi_sha_z(p,iv)
            end do
 
         end do ! end of fp = 1,num_nourbanp loop

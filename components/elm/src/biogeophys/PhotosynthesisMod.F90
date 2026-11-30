@@ -12,6 +12,8 @@ module  PhotosynthesisMod
   use shr_log_mod         , only : errMsg => shr_log_errMsg
   use abortutils          , only : endrun
   use elm_varctl          , only : iulog, use_c13, use_c14, use_cn, use_fates, use_humhol
+  use elm_varctl          , only : use_moss_topsoil_ice_limitation
+  use elm_varctl          , only : use_moss_separate_respiration_stress
   use elm_varpar          , only : nlevcan
   use elm_varctl          , only : use_hydrstress
   use elm_varpar          , only : nvegwcs, mxpft_nc, mxpft
@@ -32,7 +34,9 @@ module  PhotosynthesisMod
   use elm_varctl          , only : carbonphosphorus_only
   use elm_varctl          , only : iulog
   use pftvarcon           , only : noveg
-  use SharedParamsMod     , only : ParamsShareInst
+  use SharedParamsMod     , only : ParamsShareInst, moss_leaf_mr_dry_fraction, &
+                                 moss_leaf_mr_full_water_content, &
+                                 moss_understory_light_half_saturation
   use TopounitDataType    , only : top_as
   use TopounitType        , only : top_pp
   use VegetationDataType  , only : veg_es, veg_ns, veg_ps
@@ -48,6 +52,7 @@ module  PhotosynthesisMod
   ! !PUBLIC MEMBER FUNCTIONS:
   public :: Photosynthesis       ! Leaf stomatal resistance and leaf photosynthesis
   public :: PhotosynthesisTotal  ! Determine of total photosynthesis
+  public :: MossUnderstoryFPSN    ! SP diagnostic using a separate moss light and water state
   public :: Fractionation        ! C13 fractionation during photosynthesis
   public :: PhotosynthesisHydraulicStress ! Leaf stomatal resistance and leaf photosynthesis
                                           ! Simultaneous solution of
@@ -110,6 +115,202 @@ module  PhotosynthesisMod
   !$acc declare create(params_inst)
 
 contains
+
+  !------------------------------------------------------------------------------
+  function MossUnderstoryFPSN(pft, lai, par_below, t_soil, t10, moss_wc, &
+       topsoil_liquid_fraction, eair, pbot, cair, oair, rb, dayl_factor, &
+       air_temperature, leaf_n_per_lai, leaf_mr) result(fpsn)
+    ! Gross C3 photosynthesis of the moss layer below a vascular patch.
+    ! Its leaf maintenance respiration is also returned for the biological
+    ! moss PFT carbon budget when CN is active.
+    ! par_below is the visible flux transmitted through the host canopy (W/m2).
+    use elm_varcon, only : rgas, tfrz
+    use pftvarcon, only : vpd_min_moss, vpd_max_moss
+    use QSatMod, only : QSat
+    integer, intent(in) :: pft
+    real(r8), intent(in) :: lai, par_below, t_soil, t10, moss_wc
+    real(r8), intent(in) :: topsoil_liquid_fraction, eair, pbot, cair, oair
+    real(r8), intent(in) :: rb, dayl_factor, air_temperature
+    real(r8), intent(in) :: leaf_n_per_lai ! actual moss leaf N per unit leaf area (gN/m2)
+    real(r8), intent(out) :: leaf_mr ! moss leaf respiration (umol CO2/m2 ground/s)
+    real(r8) :: fpsn
+    real(r8) :: absorptance, par_leaf, light_scale
+    real(r8) :: fnr, act25, vcmax25, jmax25, tpu25
+    real(r8) :: vcmax, jmax, tpu, lmr, vcmaxse, jmaxse
+    real(r8) :: esat, desat, qsat_moss, dqsat, vpd, vpd_stress, wcscaler
+    real(r8) :: mr_scaler, bbb, gb_mol, gs_mol, diffusive_resistance
+    real(r8) :: incident_par_photons, reference_gross, fitted_gross, photon_cap
+    ! At prescribed understory LAI 1.25, this captures 77% of incident
+    ! visible light with PFT-18 optics, about twice the original 0.5 value.
+    real(r8), parameter :: moss_light_extinction = 2._r8
+
+    fpsn = 0._r8
+    leaf_mr = 0._r8
+    if (lai <= 0._r8 .or. dayl_factor <= 0._r8) return
+    if (pbot <= 0._r8 .or. cair <= 0._r8 .or. rb <= 0._r8) return
+    if (nint(veg_vp%c3psn(pft)) /= 1) then
+       call endrun(msg='MossUnderstoryFPSN requires a C3 moss PFT')
+    end if
+
+    ! Use moss visible leaf optics and a one-layer Beer-Lambert interception.
+    ! The extinction value is an explicit diagnostic approximation until a
+    ! second radiative canopy is solved for the prognostic moss layer.
+    absorptance = max(0._r8, min(1._r8, &
+         1._r8 - veg_vp%rhol(pft,1) - veg_vp%taul(pft,1)))
+    par_leaf = absorptance * par_below * &
+         (1._r8-exp(-moss_light_extinction*lai)) / lai
+
+    ! Match the SP PFT-18 C3 capacity and temperature responses used above.
+    fnr = veg_vp%fnr(pft)
+    act25 = veg_vp%act25(pft) * 1000._r8 / 60._r8
+    vcmax25 = veg_vp%flnr(pft) * fnr * act25 * dayl_factor * &
+         veg_vp%fnitr(pft) / (veg_vp%slatop(pft)*veg_vp%leafcn(pft))
+    jmax25 = (2.59_r8 - 0.035_r8*min(max(t10-tfrz,11._r8),35._r8)) * vcmax25
+    tpu25 = 0.167_r8 * vcmax25
+    light_scale = veg_vp%extkn(pft)
+    if (light_scale > 1.e-8_r8) then
+       light_scale = (1._r8-exp(-light_scale*lai)) / (light_scale*lai)
+    else
+       light_scale = 1._r8
+    end if
+    vcmax25 = vcmax25 * light_scale
+    jmax25 = jmax25 * light_scale
+    tpu25 = tpu25 * light_scale
+    vcmaxse = 673.39_r8 - 0.54_r8*min(max(t10-tfrz,5._r8),15._r8)
+    jmaxse = 664.70_r8 - 0.65_r8*min(max(t10-tfrz,5._r8),15._r8)
+    vcmax = vcmax25 * ft(t_soil,veg_vp%vcmaxha(pft)) * &
+         fth(t_soil,veg_vp%vcmaxhd(pft),vcmaxse, &
+         fth25(veg_vp%vcmaxhd(pft),vcmaxse))
+    jmax = jmax25 * ft(t_soil,veg_vp%jmaxha(pft)) * &
+         fth(t_soil,veg_vp%jmaxhd(pft),jmaxse, &
+         fth25(veg_vp%jmaxhd(pft),jmaxse))
+    tpu = tpu25 * ft(t_soil,veg_vp%tpuha(pft)) * &
+         fth(t_soil,veg_vp%tpuhd(pft),vcmaxse, &
+         fth25(veg_vp%tpuhd(pft),vcmaxse))
+    ! Use the CN tissue-N maintenance rate for the biological moss leaf
+    ! pool in both the intercellular-CO2 solve and the carbon budget.
+    lmr = max(0._r8, leaf_n_per_lai) * veg_vp%br_mr_pft(pft) * &
+         veg_vp%q10_mr_pft(pft)**((t_soil-tfrz-20._r8)/10._r8) / &
+         12.011e-6_r8
+
+    call QSat(t_soil,pbot,esat,desat,qsat_moss,dqsat)
+    vpd = max(0._r8,esat-eair)
+    if (vpd <= vpd_min_moss) then
+       vpd_stress = 1._r8
+    else if (vpd >= vpd_max_moss) then
+       vpd_stress = 0.1_r8
+    else
+       vpd_stress = 1._r8 - 0.9_r8 * &
+            (vpd-vpd_min_moss)/(vpd_max_moss-vpd_min_moss)
+    end if
+    wcscaler = 0._r8
+    if (moss_wc > 0._r8) then
+       wcscaler = max(0._r8,min(1._r8, &
+            (-0.656_r8+1.654_r8*log10(moss_wc))*vpd_stress))
+    end if
+    if (use_moss_topsoil_ice_limitation) wcscaler = wcscaler * &
+         max(0._r8,min(1._r8,topsoil_liquid_fraction))
+    vcmax = vcmax * wcscaler
+    mr_scaler = wcscaler
+    if (use_moss_separate_respiration_stress) then
+       mr_scaler = moss_leaf_mr_dry_fraction + &
+            (1._r8-moss_leaf_mr_dry_fraction) * &
+            min(1._r8,max(0._r8,moss_wc)/moss_leaf_mr_full_water_content)
+       if (use_moss_topsoil_ice_limitation) mr_scaler = mr_scaler * &
+            max(0._r8,min(1._r8,topsoil_liquid_fraction))
+    end if
+    lmr = lmr * mr_scaler
+    leaf_mr = max(0._r8, lmr * lai)
+    if (par_leaf <= 0._r8) return
+    bbb = (-0.195_r8 + 0.134_r8*(moss_wc+1._r8) - &
+         0.0256_r8*(moss_wc+1._r8)**2 + &
+         0.00228_r8*(moss_wc+1._r8)**3 - &
+         0.0000984_r8*(moss_wc+1._r8)**4 + &
+         0.00000168_r8*(moss_wc+1._r8)**5) * 1.e6_r8/0.634_r8
+    bbb = min(0.07_r8*1.e6_r8/0.634_r8, &
+         max(0.005_r8*1.e6_r8/0.634_r8,bbb))
+    gs_mol = max(bbb*wcscaler,1._r8)
+    gb_mol = pbot/(rgas*1.e-3_r8*air_temperature) * 1.e6_r8/rb
+    diffusive_resistance = pbot*(1.4_r8*gs_mol+1.6_r8*gb_mol) / &
+         (gb_mol*gs_mol)
+
+    fpsn = moss_understory_gross_at_par(par_below,lai,absorptance, &
+         jmax,vcmax,tpu,lmr,diffusive_resistance,cair,oair,pbot,t_soil,pft)
+
+    ! The Norby et al. (2023) 30%-shade net curve has fitted K=59.6 umol
+    ! photons/m2/s at the moss surface. Apply its light-dependent shape only
+    ! when requested. Anchor the upper measured PAR (1250) to ELM's current
+    ! C3 capacity, so temperature, water, and CO2 limitation remain active.
+    ! The fitted dark offset is not a leaf-MR parameter: measured exchange
+    ! includes moss-associated microbes and is per moss dry mass. Moss leaf MR
+    ! uses br_mr_pft and the same flux is passed to MaintenanceResp.
+    incident_par_photons = par_below * 4.6_r8
+    if (moss_understory_light_half_saturation > 0._r8 .and. &
+         incident_par_photons < 1250._r8) then
+       reference_gross = moss_understory_gross_at_par(1250._r8/4.6_r8, &
+            lai,absorptance,jmax,vcmax,tpu,lmr,diffusive_resistance, &
+            cair,oair,pbot,t_soil,pft)
+       fitted_gross = reference_gross * &
+            (incident_par_photons / &
+             (incident_par_photons + moss_understory_light_half_saturation)) / &
+            (1250._r8 / (1250._r8 + moss_understory_light_half_saturation))
+       ! Four PSII electrons are required per CO2, with the same absorbed
+       ! photon partition used by the original ELM electron-transport kernel.
+       photon_cap = (0.5_r8*(1._r8-0.15_r8)/4._r8) * &
+            absorptance * incident_par_photons * &
+            (1._r8-exp(-moss_light_extinction*lai))
+       fpsn = max(fpsn,min(fitted_gross,photon_cap))
+    end if
+  end function MossUnderstoryFPSN
+
+  function moss_understory_gross_at_par(par_below,lai,absorptance, &
+       jmax,vcmax,tpu,lmr,diffusive_resistance,cair,oair,pbot,t_soil,pft) result(gross_patch)
+    real(r8), intent(in) :: par_below,lai,absorptance,jmax,vcmax,tpu,lmr
+    real(r8), intent(in) :: diffusive_resistance,cair,oair,pbot,t_soil
+    integer, intent(in) :: pft
+    real(r8) :: gross_patch, par_leaf, qabs, je, root1, root2
+    real(r8) :: ci, ci_low, ci_high, gross, net, ci_residual
+    integer :: iter
+
+    par_leaf = absorptance * par_below * (1._r8-exp(-2._r8*lai)) / lai
+    qabs = 0.5_r8*(1._r8-0.15_r8)*par_leaf*4.6_r8
+    call quadratic(0.7_r8,-(qabs+jmax),qabs*jmax,root1,root2)
+    je = min(root1,root2)
+    ci_low = 0._r8
+    ci_high = cair
+    do iter = 1, 40
+       ci = 0.5_r8*(ci_low+ci_high)
+       gross = moss_c3_gross(ci,vcmax,je,tpu,t_soil,pbot,oair,pft)
+       net = max(0._r8,gross-lmr)
+       ci_residual = ci-cair+net*diffusive_resistance
+       if (ci_residual > 0._r8) then
+          ci_high = ci
+       else
+          ci_low = ci
+       end if
+    end do
+    gross_patch = max(0._r8, &
+         moss_c3_gross(0.5_r8*(ci_low+ci_high),vcmax,je,tpu, &
+         t_soil,pbot,oair,pft) * lai)
+  end function moss_understory_gross_at_par
+
+  function moss_c3_gross(ci,vcmax,je,tpu,t_soil,pbot,oair,pft) result(gross)
+    real(r8), intent(in) :: ci,vcmax,je,tpu,t_soil,pbot,oair
+    integer, intent(in) :: pft
+    real(r8) :: gross, kc, ko, cp, sco, ac, aj, ap, ai, root1, root2
+    kc = (404.9_r8/1.e6_r8)*pbot*ft(t_soil,veg_vp%kcha(pft))
+    ko = (278.4_r8/1.e3_r8)*pbot*ft(t_soil,veg_vp%koha(pft))
+    sco = 0.5_r8*0.209_r8/(42.75_r8/1.e6_r8)
+    cp = (0.5_r8*oair/sco)*ft(t_soil,veg_vp%cpha(pft))
+    ac = vcmax*max(ci-cp,0._r8) / &
+         max(ci+kc*(1._r8+oair/ko),1.e-12_r8)
+    aj = je*max(ci-cp,0._r8) / max(4._r8*ci+8._r8*cp,1.e-12_r8)
+    ap = 3._r8*tpu
+    call quadratic(veg_vp%theta_cj(pft),-(ac+aj),ac*aj,root1,root2)
+    ai = min(root1,root2)
+    call quadratic(0.95_r8,-(ai+ap),ai*ap,root1,root2)
+    gross = min(root1,root2)
+  end function moss_c3_gross
 
   !------------------------------------------------------------------------------
   subroutine allocParams ( this )
@@ -361,7 +562,8 @@ contains
     real(r8) :: sum_nscaler
     real(r8) :: total_lai
     integer  :: rad_layers_patch
-    real(r8) :: wcscaler, vpd_pa, vpd_stress
+    real(r8) :: wcscaler, moss_mr_scaler, vpd_pa, vpd_stress
+    real(r8) :: topsoil_water_total, topsoil_liquid_fraction
     !------------------------------------------------------------------------------
     ! Temperature and soil water response functions
 
@@ -548,6 +750,33 @@ contains
                     (vpd_pa-vpd_min_moss)/(vpd_max_moss-vpd_min_moss)
             end if
             wcscaler = max(0._r8, min(1._r8, wcscaler*vpd_stress))
+            topsoil_liquid_fraction = 1._r8
+            if (use_moss_topsoil_ice_limitation) then
+               ! A reversible sensitivity proxy: the living-moss store has
+               ! no separate ice state, so use the top peat liquid fraction
+               ! to limit photosynthetic availability during freeze/thaw.
+               topsoil_water_total = max(0._r8, col_ws%h2osoi_liq(c,1)) + &
+                    max(0._r8, col_ws%h2osoi_ice(c,1))
+               if (topsoil_water_total > 1.e-12_r8) then
+                  topsoil_liquid_fraction = max(0._r8, col_ws%h2osoi_liq(c,1)) / &
+                       topsoil_water_total
+                  wcscaler = wcscaler * topsoil_liquid_fraction
+               end if
+            end if
+            moss_mr_scaler = wcscaler
+            if (use_moss_separate_respiration_stress) then
+               ! Leaf respiration responds to tissue water independently of
+               ! VPD and photosynthetic capacity. Fine-root MR is calculated
+               ! separately and is not changed here. The nonzero dry limit
+               ! is an experimental sensitivity, not a calibrated value.
+               moss_mr_scaler = moss_leaf_mr_dry_fraction + &
+                    (1._r8 - moss_leaf_mr_dry_fraction) * &
+                    min(1._r8, max(0._r8, h2o_moss_wc(p)) / &
+                    moss_leaf_mr_full_water_content)
+               if (use_moss_topsoil_ice_limitation) then
+                  moss_mr_scaler = moss_mr_scaler * topsoil_liquid_fraction
+               end if
+            end if
             bbb(p) = max(bbb(p)*wcscaler, 1._r8)
             mbb(p) = 0._r8
          else
@@ -841,7 +1070,11 @@ contains
             if (use_humhol .and. &
                 nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
                vcmax_z(p,iv) = vcmax_z(p,iv) * wcscaler
-               lmr_z(p,iv) = lmr_z(p,iv) * wcscaler
+               if (use_moss_separate_respiration_stress) then
+                  lmr_z(p,iv) = lmr_z(p,iv) * moss_mr_scaler
+               else
+                  lmr_z(p,iv) = lmr_z(p,iv) * wcscaler
+               end if
             else
                vcmax_z(p,iv) = vcmax_z(p,iv) * btran(p)
                lmr_z(p,iv) = lmr_z(p,iv) * btran(p)

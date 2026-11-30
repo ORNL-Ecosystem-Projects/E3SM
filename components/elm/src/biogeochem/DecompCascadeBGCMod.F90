@@ -11,7 +11,7 @@ module DecompCascadeBGCMod
   use shr_log_mod            , only : errMsg => shr_log_errMsg
   use elm_varpar             , only : nlevsoi, nlevgrnd, nlevdecomp, ndecomp_cascade_transitions, ndecomp_pools
   use elm_varpar             , only : i_met_lit, i_cel_lit, i_lig_lit, i_cwd
-  use elm_varctl             , only : iulog, spinup_state, anoxia, use_lch4, use_vertsoilc
+  use elm_varctl             , only : iulog, spinup_state, anoxia, use_lch4, use_vertsoilc, use_humhol
   use elm_varcon             , only : zsoi
   use decompMod              , only : bounds_type
   use abortutils             , only : endrun
@@ -22,6 +22,7 @@ module DecompCascadeBGCMod
   use CanopyStateType        , only : canopystate_type
   use ch4Mod                 , only : ch4_type
   use ColumnType             , only : col_pp
+  use TopounitType           , only : top_pp
   use ColumnDataType         , only : col_es, col_cf
 
   use timeinfomod
@@ -625,6 +626,10 @@ contains
 
     end associate
 
+    decomp_cascade_con%initial_cn_ratio_peat(:) = decomp_cascade_con%initial_cn_ratio(:)
+    decomp_cascade_con%initial_cp_ratio_peat(:) = decomp_cascade_con%initial_cp_ratio(:)
+    decomp_cascade_con%spinup_factor_peat(:) = decomp_cascade_con%spinup_factor(:)
+
   end subroutine init_decompcascade_bgc
 
   !-----------------------------------------------------------------------
@@ -674,9 +679,9 @@ contains
     real(r8):: tau_cwd                      ! corrected fragmentation rate constant CWD
     real(r8):: cwdc_loss                    ! fragmentation rate for CWD carbon (gC/m2/s)
     real(r8):: cwdn_loss                    ! fragmentation rate for CWD nitrogen (gN/m2/s)
-    real(r8):: Q10                          ! temperature dependence
+    real(r8):: Q10_col(bounds%begc:bounds%endc) ! temperature dependence by column
     real(r8):: froz_q10                     ! separate q10 for frozen soil respiration rates.  default to same as above zero rates
-    real(r8):: decomp_depth_efolding        ! (meters) e-folding depth for reduction in decomposition [
+    real(r8):: decomp_depth_efolding_col(bounds%begc:bounds%endc) ! e-folding depth (m)
     integer :: i_litr1
     integer :: i_litr2
     integer :: i_litr3
@@ -689,7 +694,7 @@ contains
     real(r8):: t1                           ! temperature argument
     real(r8):: normalization_factor         ! factor by which to offset the decomposition rates frm century to a q10 formulation
     real(r8):: depth_scalar(bounds%begc:bounds%endc,1:nlevdecomp)
-    real(r8):: mino2lim                     !minimum anaerobic decomposition rate
+    real(r8):: mino2lim_col(bounds%begc:bounds%endc) ! minimum anaerobic decomposition rate
     !-----------------------------------------------------------------------
 
     !----- CENTURY T response function
@@ -714,7 +719,17 @@ contains
          decomp_k_pools => decomp_cascade_con%decomp_k_pools  & !(0: ndecomp_pools)    ! pflotran (0 for atm. co2)
          )
 
-      mino2lim = ParamsShareInst%mino2lim
+      do fc = 1, num_soilc
+         c = filter_soilc(fc)
+         Q10_col(c) = ParamsShareInst%Q10_hr
+         mino2lim_col(c) = ParamsShareInst%mino2lim
+         decomp_depth_efolding_col(c) = ParamsShareInst%decomp_depth_efolding
+         if (use_humhol .and. top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) then
+            Q10_col(c) = ParamsShareInst%Q10_hr_peat
+            mino2lim_col(c) = ParamsShareInst%mino2lim_peat
+            decomp_depth_efolding_col(c) = ParamsShareInst%decomp_depth_efolding_peat
+         end if
+      end do
       if ( use_century_tfunc .and. normalize_q10_to_century_tfunc ) then
 #ifndef _OPENACC
           call endrun(msg='ERROR: cannot have both use_century_tfunc and normalize_q10_to_century_tfunc set as true'//&
@@ -750,13 +765,11 @@ contains
       !tau_cwd = DecompBGCParamsInst%tau_cwd_bgc
 
       ! set "Q10" parameter
-      Q10 = ParamsShareInst%Q10_hr
 
       ! set "froz_q10" parameter
       froz_q10  = ParamsShareInst%froz_q10
 
       ! Set "decomp_depth_efolding" parameter
-      decomp_depth_efolding = ParamsShareInst%decomp_depth_efolding
 
       ! translate to per-second time constant
       k_l1 = 1._r8    / (secspday * days_per_year * tau_l1)
@@ -835,10 +848,10 @@ contains
                   if (j==1) t_scalar(c,:) = 0._r8
                   if (t_soisno(c,j) >= SHR_CONST_TKFRZ) then
                      t_scalar(c,1)=t_scalar(c,1) + &
-                          (Q10**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))*fr(c,j)
+                          (Q10_col(c)**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))*fr(c,j)
                   else
                      t_scalar(c,1)=t_scalar(c,1) + &
-                          (Q10**(-25._r8/10._r8))*(froz_q10**((t_soisno(c,j)-SHR_CONST_TKFRZ)/10._r8))*fr(c,j)
+                          (Q10_col(c)**(-25._r8/10._r8))*(froz_q10**((t_soisno(c,j)-SHR_CONST_TKFRZ)/10._r8))*fr(c,j)
                   endif
                end do
             end do
@@ -902,11 +915,11 @@ contains
                      if (j==1) o_scalar(c,:) = 0._r8
 
                      if (.not. anoxia_wtsat) then
-                        o_scalar(c,1) = o_scalar(c,1) + fr(c,j) * max(o2stress_unsat(c,j), mino2lim)
+                        o_scalar(c,1) = o_scalar(c,1) + fr(c,j) * max(o2stress_unsat(c,j), mino2lim_col(c))
                      else
                         o_scalar(c,1) = o_scalar(c,1) + fr(c,j) * &
-                             (max(o2stress_unsat(c,j), mino2lim)*(1._r8 - finundated(c)) + &
-                             max(o2stress_sat(c,j), mino2lim)*finundated(c) )
+                             (max(o2stress_unsat(c,j), mino2lim_col(c))*(1._r8 - finundated(c)) + &
+                             max(o2stress_sat(c,j), mino2lim_col(c))*finundated(c) )
                      end if
                   end do
                end do
@@ -935,9 +948,9 @@ contains
                do fc = 1,num_soilc
                   c = filter_soilc(fc)
                   if (t_soisno(c,j) >= SHR_CONST_TKFRZ) then
-                     t_scalar(c,j)= (Q10**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))
+                     t_scalar(c,j)= (Q10_col(c)**((t_soisno(c,j)-(SHR_CONST_TKFRZ+25._r8))/10._r8))
                   else
-                     t_scalar(c,j)= (Q10**(-25._r8/10._r8))*(froz_q10**((t_soisno(c,j)-SHR_CONST_TKFRZ)/10._r8))
+                     t_scalar(c,j)= (Q10_col(c)**(-25._r8/10._r8))*(froz_q10**((t_soisno(c,j)-SHR_CONST_TKFRZ)/10._r8))
                   endif
                end do
             end do
@@ -991,10 +1004,10 @@ contains
                      c = filter_soilc(fc)
 
                      if (.not. anoxia_wtsat) then
-                        o_scalar(c,j) = max(o2stress_unsat(c,j), mino2lim)
+                        o_scalar(c,j) = max(o2stress_unsat(c,j), mino2lim_col(c))
                      else
-                        o_scalar(c,j) = max(o2stress_unsat(c,j), mino2lim) * (1._r8 - finundated(c)) + &
-                             max(o2stress_sat(c,j), mino2lim) * finundated(c)
+                        o_scalar(c,j) = max(o2stress_unsat(c,j), mino2lim_col(c)) * (1._r8 - finundated(c)) + &
+                             max(o2stress_sat(c,j), mino2lim_col(c)) * finundated(c)
                      end if
                   end do
                end do
@@ -1009,10 +1022,11 @@ contains
 
       if ( normalize_q10_to_century_tfunc ) then
          ! scale all decomposition rates by a constant to compensate for offset between original CENTURY temp func and Q10
-         normalization_factor = (catanf(normalization_tref)/catanf_30) / (q10**((normalization_tref-25._r8)/10._r8))
          do j = 1, nlevdecomp
             do fc = 1,num_soilc
                c = filter_soilc(fc)
+               normalization_factor = (catanf(normalization_tref)/catanf_30) / &
+                    (Q10_col(c)**((normalization_tref-25._r8)/10._r8))
                t_scalar(c,j) = t_scalar(c,j) * normalization_factor
             end do
          end do
@@ -1024,7 +1038,7 @@ contains
          do j = 1, nlevdecomp
             do fc = 1,num_soilc
                c = filter_soilc(fc)
-               depth_scalar(c,j) = exp(-zsoi(j)/decomp_depth_efolding)
+               depth_scalar(c,j) = exp(-zsoi(j)/decomp_depth_efolding_col(c))
             end do
          end do
       end if

@@ -18,7 +18,7 @@ module CH4Mod
   use landunit_varcon    , only : istdlak
   use elm_time_manager   , only : get_step_size, get_nstep
   use elm_varctl         , only : iulog, use_cn, use_lch4, use_microbe_methane, &
-       use_legacy_ch4_with_microbe, use_fates
+       use_legacy_ch4_with_microbe, use_fates, use_humhol
   use abortutils         , only : endrun
   use decompMod          , only : bounds_type
   use SharedParamsMod    , only : ParamsShareInst
@@ -31,6 +31,7 @@ module CH4Mod
   use SoilStateType      , only : soilstate_type
   use GridcellType       , only : grc_pp
   use TopounitDataType   , only : top_as  ! for topounit-level atmospheric state forcing
+  use TopounitType       , only : top_pp
   use LandunitType       , only : lun_pp
   use ColumnType         , only : col_pp
   use ColumnDataType     , only : col_es, col_ws, col_wf, col_cf, col_nf
@@ -1971,7 +1972,7 @@ contains
     real(r8) :: q10lake          ! For now, take to be the same as q10ch4 * 1.5.
     real(r8) :: q10lakebase      ! (K) base temperature for lake CH4 production
     real(r8) :: partition_z
-    real(r8) :: mino2lim         ! minimum anaerobic decomposition rate as a fraction of potential aerobic rate
+    real(r8) :: mino2lim_col(bounds%begc:bounds%endc) ! shared minimum anaerobic rate by column
     real(r8) :: q10ch4           ! additional Q10 for methane production ABOVE the soil decomposition temperature relationship
     real(r8) :: q10ch4base       ! temperature at which the effective f_ch4 actually equals the constant f_ch4
     real(r8) :: f_ch4            ! ratio of CH4 production to total C mineralization
@@ -2059,7 +2060,12 @@ contains
       q10lakebase      = CH4ParamsInst%q10lakebase
 
       ! Shared constant with other modules
-      mino2lim = ParamsShareInst%mino2lim
+      do fc = 1, num_methc
+         c = filter_methc(fc)
+         mino2lim_col(c) = ParamsShareInst%mino2lim
+         if (use_humhol .and. top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) &
+              mino2lim_col(c) = ParamsShareInst%mino2lim_peat
+      end do
 
       q10lake = q10ch4 * 1.5_r8
 
@@ -2122,7 +2128,7 @@ contains
                         if (annavg_finrw(c) /= spval) then
                            seasonalfin = max(finundated(c)-annavg_finrw(c), 0._r8)
                            if (seasonalfin > 0._r8) then
-                              sif(c) = (annavg_finrw(c) + mino2lim*seasonalfin) / finundated(c)
+                              sif(c) = (annavg_finrw(c) + mino2lim_col(c)*seasonalfin) / finundated(c)
                               base_decomp = base_decomp * sif(c)
                            end if
                         end if

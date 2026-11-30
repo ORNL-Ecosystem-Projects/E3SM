@@ -578,7 +578,7 @@ contains
 
            do j = 1,nlevdecomp
               do p = col_pp%pfti(c), col_pp%pftf(c)
-                 if (veg_pp%active(p).and. (veg_pp%itype(p) .ne. noveg)) then
+                 if (veg_pp%bgc_active(p).and. (veg_pp%itype(p) .ne. noveg)) then
                     !lamda_up = npimbalance(p) ! partial_vcmax/partial_lpc / partial_vcmax/partial_lnc
                     lamda_up = cp_scalar(p)/max(cn_scalar(p),1e-20_r8)
                     lamda_up = min(max(lamda_up,0.0_r8), 150.0_r8)
@@ -586,14 +586,14 @@ contains
                          (km_ptase + max(lamda_up - lamda_ptase, 0.0_r8))
                     if (NFIX_PTASE_plant) then
                        biochem_pmin_to_plant_vr_patch(p,j) = ptase_tmp * alpha_ptase(veg_pp%itype(p))
-                       biochem_pmin_vr(c,j) = biochem_pmin_vr(c,j) + ptase_tmp * veg_pp%wtcol(p) * &
+                       biochem_pmin_vr(c,j) = biochem_pmin_vr(c,j) + ptase_tmp * veg_pp%bgc_wtcol(p) * &
                             (1._r8 - alpha_ptase(veg_pp%itype(p)))
-                       biochem_pmin_to_ecosysp_vr_col_pot(c,j) = biochem_pmin_to_ecosysp_vr_col_pot(c,j) + ptase_tmp  * veg_pp%wtcol(p)
+                       biochem_pmin_to_ecosysp_vr_col_pot(c,j) = biochem_pmin_to_ecosysp_vr_col_pot(c,j) + ptase_tmp  * veg_pp%bgc_wtcol(p)
                     else
                        biochem_pmin_to_plant_vr_patch(p,j) = 0._r8
-                       biochem_pmin_vr(c,j) = biochem_pmin_vr(c,j) + ptase_tmp * veg_pp%wtcol(p)
+                       biochem_pmin_vr(c,j) = biochem_pmin_vr(c,j) + ptase_tmp * veg_pp%bgc_wtcol(p)
                        biochem_pmin_to_ecosysp_vr_col_pot(c,j) = biochem_pmin_to_ecosysp_vr_col_pot(c,j) + &
-                            ptase_tmp  * veg_pp%wtcol(p)
+                            ptase_tmp  * veg_pp%bgc_wtcol(p)
                     endif
                  end if
               enddo
@@ -692,14 +692,14 @@ contains
 
                 ! sum up biochem_pmin_to_plant
                 do p = col_pp%pfti(c), col_pp%pftf(c)
-                    if (veg_pp%active(p).and. (veg_pp%itype(p) .ne. noveg)) then
+                    if (veg_pp%bgc_active(p).and. (veg_pp%itype(p) .ne. noveg)) then
                         !biochem_pmin_to_plant_patch(p) = 0._r8
                         do j = 1,nlevdecomp
                             biochem_pmin_to_plant_patch(p) = biochem_pmin_to_plant_patch(p) + &
                                  biochem_pmin_to_plant_vr_patch(p,j) * col_pp%dz(c,j)
                          end do
                          biochem_pmin_to_plant(c) = biochem_pmin_to_plant(c) + &
-                              biochem_pmin_to_plant_patch(p)*veg_pp%wtcol(p)
+                              biochem_pmin_to_plant_patch(p)*veg_pp%bgc_wtcol(p)
                     end if
                 end do
             else

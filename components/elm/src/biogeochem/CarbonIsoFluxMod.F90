@@ -8,6 +8,8 @@ module CarbonIsoFluxMod
   use shr_log_mod            , only : errMsg => shr_log_errMsg
   use elm_varpar             , only : ndecomp_cascade_transitions, nlevdecomp, ndecomp_pools
   use elm_varpar             , only : max_patch_per_col, maxpatch_pft
+  use elm_varctl             , only : use_microbe_methane
+  use pftvarcon              , only : nonvascular
   use abortutils             , only : endrun
   use CNDecompCascadeConType , only : decomp_cascade_con
   use VegetationPropertiesType         , only : veg_vp
@@ -1003,7 +1005,7 @@ contains
 
     associate(                                                                           &
          ivt                       =>    veg_pp%itype                                     , & ! Input:  [integer  (:)   ]  pft vegetation type
-         wtcol                     =>    veg_pp%wtcol                                     , & ! Input:  [real(r8) (:)   ]  weight (relative to column) for this pft (0-1)
+         wtcol                     =>    veg_pp%bgc_wtcol                                     , & ! Input:  [real(r8) (:)   ]  weight (relative to column) for this pft (0-1)
 
          lf_flab                   =>    veg_vp%lf_flab                            , & ! Input:  [real(r8) (:)   ]  leaf litter labile fraction
          lf_fcel                   =>    veg_vp%lf_fcel                            , & ! Input:  [real(r8) (:)   ]  leaf litter cellulose fraction
@@ -1029,7 +1031,13 @@ contains
 
                if ( pi <=  col_pp%npfts(c) ) then
                   p = col_pp%pfti(c) + pi - 1
-                  if (veg_pp%active(p)) then
+                  if (veg_pp%bgc_active(p)) then
+                     if (use_microbe_methane .and. nonvascular(ivt(p)) == 1._r8) then
+                        col_cf%phenology_c_to_moss_litter_c(c,j) = col_cf%phenology_c_to_moss_litter_c(c,j) + &
+                             wtcol(p) * (leafc_to_litter(p)*leaf_prof(p,j) + &
+                             frootc_to_litter(p)*froot_prof(p,j))
+                        cycle
+                     end if
                      ! leaf litter carbon fluxes
                      phenology_c_to_litr_met_c(c,j) = phenology_c_to_litr_met_c(c,j) &
                           + leafc_to_litter(p) * lf_flab(ivt(p)) * wtcol(p) * leaf_prof(p,j)
@@ -1079,7 +1087,7 @@ contains
 
      associate(                                                                                       &
           ivt                            =>    veg_pp%itype                                            , & ! Input:  [integer  (:)   ]  pft vegetation type
-          wtcol                          =>    veg_pp%wtcol                                            , & ! Input:  [real(r8) (:)   ]  pft weight relative to column (0-1)
+          wtcol                          =>    veg_pp%bgc_wtcol                                            , & ! Input:  [real(r8) (:)   ]  pft weight relative to column (0-1)
 
           lf_flab                        =>    veg_vp%lf_flab                                   , & ! Input:  [real(r8) (:)   ]  leaf litter labile fraction
           lf_fcel                        =>    veg_vp%lf_fcel                                   , & ! Input:  [real(r8) (:)   ]  leaf litter cellulose fraction
@@ -1128,7 +1136,7 @@ contains
                 if (pi <=  col_pp%npfts(c)) then
                    p = col_pp%pfti(c) + pi - 1
 
-                   if (veg_pp%active(p)) then
+                   if (veg_pp%bgc_active(p)) then
 
                       ! leaf gap mortality carbon fluxes
                       gap_mortality_c_to_litr_met_c(c,j) = gap_mortality_c_to_litr_met_c(c,j) + &
@@ -1227,7 +1235,7 @@ contains
 
      associate(                                                                                           &
           ivt                              =>    veg_pp%itype                                              , & ! Input:  [integer  (:)   ]  pft vegetation type
-          wtcol                            =>    veg_pp%wtcol                                              , & ! Input:  [real(r8) (:)   ]  pft weight relative to column (0-1)
+          wtcol                            =>    veg_pp%bgc_wtcol                                              , & ! Input:  [real(r8) (:)   ]  pft weight relative to column (0-1)
 
           lf_flab                          =>    veg_vp%lf_flab                                     , & ! Input:  [real(r8) (:)   ]  leaf litter labile fraction
           lf_fcel                          =>    veg_vp%lf_fcel                                     , & ! Input:  [real(r8) (:)   ]  leaf litter cellulose fraction
@@ -1280,7 +1288,7 @@ contains
                 if (pi <=  col_pp%npfts(c)) then
                    p = col_pp%pfti(c) + pi - 1
 
-                   if (veg_pp%active(p)) then
+                   if (veg_pp%bgc_active(p)) then
 
                       ! leaf harvest mortality carbon fluxes
                       harvest_c_to_litr_met_c(c,j) = harvest_c_to_litr_met_c(c,j) + &
@@ -1354,7 +1362,7 @@ contains
              if (pi <=  col_pp%npfts(c)) then
                 p = col_pp%pfti(c) + pi - 1
 
-                if (veg_pp%active(p)) then
+                if (veg_pp%bgc_active(p)) then
                    chrv_deadstemc_to_prod10c(c)  = chrv_deadstemc_to_prod10c(c)  + &
                         phrv_deadstemc_to_prod10c(p)  * wtcol(p)
                    chrv_deadstemc_to_prod100c(c)  = chrv_deadstemc_to_prod100c(c)  + &

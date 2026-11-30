@@ -21,7 +21,7 @@ module EcosystemBalanceCheckMod
   use spmdMod             , only : masterproc
   use CNDecompCascadeConType , only : decomp_cascade_con
   use elm_varpar          , only: ndecomp_cascade_transitions
-  use subgridAveMod       , only : p2c, c2g, unity
+  use subgridAveMod       , only : p2c, p2c_bgc_1d_filter, c2g, unity
   ! soil erosion
   use elm_varctl          , only : use_erosion, ero_ccycle
   ! bgc interface & pflotran:
@@ -263,6 +263,7 @@ contains
          phen_c_to_litr_met        =>    col_cf%phenology_c_to_litr_met_c , & ! Input: phenology C flux to metabolic litter
          phen_c_to_litr_cel        =>    col_cf%phenology_c_to_litr_cel_c , & ! Input: phenology C flux to cellulose litter
          phen_c_to_litr_lig        =>    col_cf%phenology_c_to_litr_lig_c , & ! Input: phenology C flux to lignin litter
+         phen_c_to_moss_litter     =>    col_cf%phenology_c_to_moss_litter_c , &
          col_cinputs               =>    col_cf%cinputs                   , & ! Output: [real(r8) (:)]  column-level C inputs (gC/m2/s)
          col_coutputs              =>    col_cf%coutputs                  , & ! Output: [real(r8) (:)]  column-level C outputs (gC/m2/s)
          col_begcb                 =>    col_cs%begcb                    , & ! Output: [real(r8) (:) ]  carbon mass, beginning of time step (gC/m**2)
@@ -381,12 +382,12 @@ contains
           do j = 1, nlevdecomp
              phen_litter_sink = phen_litter_sink + &
                   (phen_c_to_litr_met(c,j) + phen_c_to_litr_cel(c,j) + &
-                   phen_c_to_litr_lig(c,j)) * dzsoi_decomp(j) * dt
+                   phen_c_to_litr_lig(c,j) + phen_c_to_moss_litter(c,j)) * dzsoi_decomp(j) * dt
           end do
           phen_litter_source = 0._r8
           do p = col_pp%pfti(c), col_pp%pftf(c)
-             if (veg_pp%active(p) .and. veg_pp%itype(p) /= noveg) then
-                phen_litter_source = phen_litter_source + veg_pp%wtcol(p) * &
+             if (veg_pp%bgc_active(p) .and. veg_pp%itype(p) /= noveg) then
+                phen_litter_source = phen_litter_source + veg_pp%bgc_wtcol(p) * &
                      (veg_cf%leafc_to_litter(p) + veg_cf%frootc_to_litter(p) + &
                       veg_cf%livestemc_to_litter(p)) * dt
              end if
@@ -399,7 +400,7 @@ contains
           write(iulog,*)'phen litter src/sink  = ',phen_litter_source,phen_litter_sink
           write(iulog,*)'patch carbon diagnostics for failing column'
           do p = col_pp%pfti(c), col_pp%pftf(c)
-             if (veg_pp%active(p) .and. veg_pp%itype(p) /= noveg) then
+             if (veg_pp%bgc_active(p) .and. veg_pp%itype(p) /= noveg) then
                 veg_cs%endcb(p) = veg_cs%totpftc(p)
                 patch_delta = veg_cs%endcb(p) - veg_cs%begcb(p)
                 patch_litter_source = &
@@ -409,9 +410,9 @@ contains
                      (veg_cf%hrv_leafc_to_prod1c(p) + veg_cf%hrv_livestemc_to_prod1c(p) + &
                       veg_cf%hrv_grainc_to_prod1c(p) + veg_cf%hrv_deadstemc_to_prod10c(p) + &
                       veg_cf%hrv_deadstemc_to_prod100c(p)) * dt
-                write(iulog,*)'  patch balance = ',p,veg_pp%itype(p),veg_pp%wtcol(p), &
-                     veg_cs%begcb(p),veg_cs%endcb(p),patch_delta,patch_delta*veg_pp%wtcol(p), &
-                     patch_litter_source,patch_litter_source*veg_pp%wtcol(p),patch_product_source
+                write(iulog,*)'  patch balance = ',p,veg_pp%itype(p),veg_pp%bgc_wtcol(p), &
+                     veg_cs%begcb(p),veg_cs%endcb(p),patch_delta,patch_delta*veg_pp%bgc_wtcol(p), &
+                     patch_litter_source,patch_litter_source*veg_pp%bgc_wtcol(p),patch_product_source
                 write(iulog,*)'  patch fluxes  = ',p,veg_cf%ar(p)*dt,veg_cf%mr(p)*dt, &
                      veg_cf%gr(p)*dt,veg_cf%xr(p)*dt,veg_cf%gpp(p)*dt,veg_cf%npp(p)*dt
                 write(iulog,*)'  patch pools   = ',p,veg_cs%cpool(p),veg_cs%xsmrpool(p), &
@@ -561,10 +562,10 @@ contains
             if (use_fan) col_ninputs(c) = col_ninputs(c) + fan_totnin(c)
 
             do p = col_pp%pfti(c), col_pp%pftf(c)
-               if (veg_pp%active(p) .and. (veg_pp%itype(p) .ne. noveg)) then
-                  col_ninputs(c) = col_ninputs(c) + supplement_to_plantn(p) * veg_pp%wtcol(p)
-                  col_ninputs(c) = col_ninputs(c) + ndep_to_npool(p) * veg_pp%wtcol(p)
-                  col_ninputs(c) = col_ninputs(c) + moss_nfix_to_npool(p) * veg_pp%wtcol(p)
+               if (veg_pp%bgc_active(p) .and. (veg_pp%itype(p) .ne. noveg)) then
+                  col_ninputs(c) = col_ninputs(c) + supplement_to_plantn(p) * veg_pp%bgc_wtcol(p)
+                  col_ninputs(c) = col_ninputs(c) + ndep_to_npool(p) * veg_pp%bgc_wtcol(p)
+                  col_ninputs(c) = col_ninputs(c) + moss_nfix_to_npool(p) * veg_pp%bgc_wtcol(p)
                end if
             end do
 
@@ -760,10 +761,10 @@ contains
       err_found = .false.
 
       if(.not.use_fates)then
-         call p2c(bounds,num_soilc,filter_soilc, &
+         call p2c_bgc_1d_filter(bounds,num_soilc,filter_soilc, &
               leafp_to_litter(bounds%begp:bounds%endp), &
               leafp_to_litter_col(bounds%begc:bounds%endc))
-         call p2c(bounds,num_soilc,filter_soilc, &
+         call p2c_bgc_1d_filter(bounds,num_soilc,filter_soilc, &
               frootp_to_litter(bounds%begp:bounds%endp), &
               frootp_to_litter_col(bounds%begc:bounds%endc))
       end if
@@ -827,8 +828,8 @@ contains
 
          else
             do p = col_pp%pfti(c), col_pp%pftf(c)
-               if (veg_pp%active(p) .and. (veg_pp%itype(p) .ne. noveg)) then
-                  col_pinputs(c) = col_pinputs(c) + supplement_to_plantp(p) * veg_pp%wtcol(p)
+               if (veg_pp%bgc_active(p) .and. (veg_pp%itype(p) .ne. noveg)) then
+                  col_pinputs(c) = col_pinputs(c) + supplement_to_plantp(p) * veg_pp%bgc_wtcol(p)
                end if
             end do
 

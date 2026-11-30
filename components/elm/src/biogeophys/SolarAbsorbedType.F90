@@ -35,6 +35,16 @@ module SolarAbsorbedType
      real(r8), pointer :: sub_surf_abs_SW_col    (:) => null()  ! col percent of solar radiation absorbed below first snow layer
      real(r8), pointer :: sabv_patch             (:) => null()  ! patch solar radiation absorbed by vegetation (W/m**2)
 
+     ! Paired-bog multilayer shortwave diagnostics. These are diagnostic
+     ! ground-area fluxes and are not restart state.
+     real(r8), pointer :: mc_tree_abs_sw_patch       (:) => null()
+     real(r8), pointer :: mc_understory_abs_sw_patch (:) => null()
+     real(r8), pointer :: mc_lower_abs_sw_patch      (:) => null()
+     real(r8), pointer :: mc_lower_par_direct_patch  (:) => null()
+     real(r8), pointer :: mc_lower_par_diffuse_patch (:) => null()
+     real(r8), pointer :: mc_apar_closure_patch      (:) => null()
+     real(r8), pointer :: mc_sw_closure_patch        (:) => null()
+
      real(r8), pointer :: sabs_roof_dir_lun      (:,:) => null() ! lun direct solar absorbed by roof per unit ground area per unit incident flux
      real(r8), pointer :: sabs_roof_dif_lun      (:,:) => null() ! lun diffuse solar absorbed by roof per unit ground area per unit incident flux
      real(r8), pointer :: sabs_sunwall_dir_lun   (:,:) => null() ! lun direct  solar absorbed by sunwall per unit wall area per unit incident flux
@@ -109,6 +119,13 @@ contains
     allocate(this%parsun_z_patch         (begp:endp,1:nlevcan))    ; this%parsun_z_patch         (:,:) = spval
     allocate(this%parsha_z_patch         (begp:endp,1:nlevcan))    ; this%parsha_z_patch         (:,:) = spval
     allocate(this%sabv_patch             (begp:endp))              ; this%sabv_patch             (:)   = spval
+    allocate(this%mc_tree_abs_sw_patch       (begp:endp))          ; this%mc_tree_abs_sw_patch       (:) = 0._r8
+    allocate(this%mc_understory_abs_sw_patch (begp:endp))          ; this%mc_understory_abs_sw_patch (:) = 0._r8
+    allocate(this%mc_lower_abs_sw_patch      (begp:endp))          ; this%mc_lower_abs_sw_patch      (:) = 0._r8
+    allocate(this%mc_lower_par_direct_patch  (begp:endp))          ; this%mc_lower_par_direct_patch  (:) = 0._r8
+    allocate(this%mc_lower_par_diffuse_patch (begp:endp))          ; this%mc_lower_par_diffuse_patch (:) = 0._r8
+    allocate(this%mc_apar_closure_patch      (begp:endp))          ; this%mc_apar_closure_patch      (:) = 0._r8
+    allocate(this%mc_sw_closure_patch        (begp:endp))          ; this%mc_sw_closure_patch        (:) = 0._r8
     allocate(this%sabg_patch             (begp:endp))              ; this%sabg_patch             (:)   = spval
     allocate(this%sabg_lyr_patch         (begp:endp,-nlevsno+1:1)) ; this%sabg_lyr_patch         (:,:) = spval
     allocate(this%sabg_pen_patch         (begp:endp))              ; this%sabg_pen_patch         (:)   = spval
@@ -199,6 +216,28 @@ contains
          avgflag='A', long_name='solar rad absorbed by veg', &
          ptr_patch=this%sabv_patch, c2l_scale_type='urbanf')
 
+    call hist_addfld1d (fname='MC_TREE_ABS_SW', units='W/m^2', &
+         avgflag='A', long_name='paired-bog tree-layer absorbed shortwave per unit ground area', &
+         ptr_patch=this%mc_tree_abs_sw_patch, default='inactive')
+    call hist_addfld1d (fname='MC_UNDERSTORY_ABS_SW', units='W/m^2', &
+         avgflag='A', long_name='paired-bog shrub and low-vascular-layer absorbed shortwave per unit ground area', &
+         ptr_patch=this%mc_understory_abs_sw_patch, default='inactive')
+    call hist_addfld1d (fname='MC_LOWER_ABS_SW', units='W/m^2', &
+         avgflag='A', long_name='paired-bog moss and ground lower-surface absorbed shortwave', &
+         ptr_patch=this%mc_lower_abs_sw_patch, default='inactive')
+    call hist_addfld1d (fname='MC_LOWER_PAR_DIRECT', units='W/m^2', &
+         avgflag='A', long_name='direct visible radiation incident on paired-bog moss and ground', &
+         ptr_patch=this%mc_lower_par_direct_patch, default='inactive')
+    call hist_addfld1d (fname='MC_LOWER_PAR_DIFFUSE', units='W/m^2', &
+         avgflag='A', long_name='diffuse visible radiation incident on paired-bog moss and ground', &
+         ptr_patch=this%mc_lower_par_diffuse_patch, default='inactive')
+    call hist_addfld1d (fname='MC_APAR_CLOSURE', units='W/m^2', &
+         avgflag='A', long_name='paired-bog mapped leaf APAR minus assigned leaf-absorption target', &
+         ptr_patch=this%mc_apar_closure_patch, default='inactive')
+    call hist_addfld1d (fname='MC_SW_CLOSURE', units='W/m^2', &
+         avgflag='A', long_name='paired-bog multilayer shortwave conservation residual', &
+         ptr_patch=this%mc_sw_closure_patch, default='inactive')
+
     this%sabg_patch(begp:endp) = spval
     call hist_addfld1d (fname='SABG', units='W/m^2',  &
          avgflag='A', long_name='solar rad absorbed by ground', &
@@ -280,6 +319,13 @@ contains
     this%fsr_nir_i_patch        (begp:endp) = 0._r8
     this%fsr_vis_d_patch        (begp:endp) = 0._r8
     this%fsr_vis_i_patch        (begp:endp) = 0._r8
+    this%mc_tree_abs_sw_patch       (begp:endp) = 0._r8
+    this%mc_understory_abs_sw_patch (begp:endp) = 0._r8
+    this%mc_lower_abs_sw_patch      (begp:endp) = 0._r8
+    this%mc_lower_par_direct_patch  (begp:endp) = 0._r8
+    this%mc_lower_par_diffuse_patch (begp:endp) = 0._r8
+    this%mc_apar_closure_patch      (begp:endp) = 0._r8
+    this%mc_sw_closure_patch        (begp:endp) = 0._r8
 
   end subroutine InitCold
 

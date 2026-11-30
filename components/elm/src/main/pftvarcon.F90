@@ -11,7 +11,7 @@ module pftvarcon
   use abortutils  , only : endrun
   use elm_varpar  , only : mxpft, numrad, ivis, inir
   use elm_varpar  , only:  mxpft_nc
-  use elm_varctl  , only : iulog, use_vertsoilc
+  use elm_varctl  , only : iulog, use_vertsoilc, use_humhol
   use elm_varpar  , only : nlevdecomp_full, nsoilorder
   use elm_varctl  , only : nu_com
   !-------------------------------------------------------------------------------------------
@@ -186,7 +186,7 @@ module pftvarcon
   real(r8), allocatable :: fr_fcel(:)      !fine root litter cellulose fraction
   real(r8), allocatable :: fr_flig(:)      !fine root litter lignin fraction
   real(r8), allocatable :: leaf_long(:)    !leaf longevity (yrs)
-  real(r8), allocatable :: leaf_offset_senescence_fraction(:) !fraction of displayed leaves shed per seasonal offset
+  real(r8), allocatable :: leaf_offset_senescence_fraction(:) !fraction of displayed leaves and fine roots shed per seasonal offset
   real(r8), allocatable :: froot_long(:)   !fine root longevity(yrs)
   real(r8), allocatable :: evergreen(:)    !binary flag for evergreen leaf habit (0 or 1)
   real(r8), allocatable :: stress_decid(:) !binary flag for stress-deciduous leaf habit (0 or 1)
@@ -314,6 +314,7 @@ module pftvarcon
   real(r8)              :: laimax
   ! Hydrology
   real(r8)              :: rsub_top_globalmax
+  real(r8)              :: rsub_top_globalmax_peat
   real(r8)              :: humhol_ht                ! fallback hummock-hollow relief (m)
   real(r8)              :: qflx_h2osfc_surfrate     ! peat surface-water export coefficient (1/(mm s))
   real(r8)              :: peatland_fen_outlet_depth ! terminal fen outlet stage above ground (mm)
@@ -1066,6 +1067,12 @@ contains
     end if
     call ncd_io('rsub_top_globalmax', rsub_top_globalmax, 'read', ncid, readvar=readv, posNOTonfile=.true.)
     if (.not. readv) rsub_top_globalmax = 10._r8
+    rsub_top_globalmax_peat = rsub_top_globalmax
+    if (use_humhol) then
+       call ncd_io('rsub_top_globalmax_peat', rsub_top_globalmax_peat, 'read', ncid, &
+            readvar=readv, posNOTonfile=.true.)
+       if (.not. readv) rsub_top_globalmax_peat = rsub_top_globalmax
+    end if
     call ncd_io('humhol_ht', humhol_ht, 'read', ncid, readvar=readv, posNOTonfile=.true.)
     if (.not. readv) humhol_ht = 0.15_r8
     call ncd_io('qflx_h2osfc_surfrate', qflx_h2osfc_surfrate, 'read', ncid, readvar=readv, posNOTonfile=.true.)

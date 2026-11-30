@@ -64,11 +64,14 @@ module VegetationType
      real(r8), pointer :: wtlunit       (:) => null() ! weight (relative to landunit)
      integer , pointer :: column        (:) => null() ! index into column level quantities
      real(r8), pointer :: wtcol         (:) => null() ! weight (relative to column)
+     real(r8), pointer :: bgc_wtcol     (:) => null() ! additive biological weight relative to column
 
      ! topological mapping functionality
      integer , pointer :: itype         (:) => null() ! patch vegetation
      integer , pointer :: mxy           (:) => null() ! m index for laixy(i,j,m),etc. (undefined for special landunits)
      logical , pointer :: active        (:) => null() ! true=>do computations on this patch
+     logical , pointer :: bgc_active    (:) => null() ! true=>include in vegetation C/N/P calculations
+     logical , pointer :: is_moss_bgc_overlay (:) => null() ! PFT-18 biological patch beneath physical hosts
 
      logical, pointer  :: is_on_soil_col(:) => null() ! true, if it is on a column that is soil
      logical, pointer  :: is_on_crop_col(:) => null() ! ture, if it is on a column that is assocaited with crops
@@ -121,9 +124,12 @@ contains
     allocate(this%wtlunit   (begp:endp)); this%wtlunit     (:) = spval
     allocate(this%column    (begp:endp)); this%column      (:) = ispval
     allocate(this%wtcol     (begp:endp)); this%wtcol       (:) = spval
+    allocate(this%bgc_wtcol (begp:endp)); this%bgc_wtcol   (:) = 0._r8
     allocate(this%itype     (begp:endp)); this%itype       (:) = ispval
     allocate(this%mxy       (begp:endp)); this%mxy         (:) = ispval
     allocate(this%active    (begp:endp)); this%active      (:) = .false.
+    allocate(this%bgc_active(begp:endp)); this%bgc_active  (:) = .false.
+    allocate(this%is_moss_bgc_overlay(begp:endp)); this%is_moss_bgc_overlay(:) = .false.
 
     allocate(this%is_on_soil_col(begp:endp)); this%is_on_soil_col(:) = .false.
     allocate(this%is_on_crop_col(begp:endp)); this%is_on_crop_col(:) = .false.
@@ -156,9 +162,12 @@ contains
     deallocate(this%wtlunit   )
     deallocate(this%column    )
     deallocate(this%wtcol     )
+    deallocate(this%bgc_wtcol )
     deallocate(this%itype     )
     deallocate(this%mxy       )
     deallocate(this%active    )
+    deallocate(this%bgc_active)
+    deallocate(this%is_moss_bgc_overlay)
 
     deallocate(this%is_on_soil_col)
     deallocate(this%is_on_crop_col)

@@ -16,7 +16,7 @@ module SatellitePhenologyMod
   use decompMod       , only : bounds_type
   use abortutils      , only : endrun
   use elm_varctl      , only : scmlat,scmlon,single_column
-  use elm_varctl      , only : iulog, use_lai_streams
+  use elm_varctl      , only : iulog, use_lai_streams, use_humhol, use_moss_understory
   use elm_varcon      , only : grlnd
   use controlMod      , only : NLFilename
   use decompMod       , only : gsmap_lnd_gdc2glo
@@ -75,6 +75,7 @@ contains
     !
     ! !USES:
     use elm_varctl       , only : inst_name
+    use elm_varpar       , only : maxpatch_pft
     use elm_time_manager , only : get_calendar
     use ncdio_pio        , only : pio_subsystem
     use shr_pio_mod      , only : shr_pio_getiotype
@@ -102,7 +103,6 @@ contains
     character(*), parameter    :: subName = "('laidyn_init')"
     character(*), parameter    :: F00 = "('(laidyn_init) ',4a)"
     character(*), parameter    :: laiString = "LAI"  ! base string for field string
-    integer     , parameter    :: numLaiFields = 16  ! number of fields to build field string
     character(CX)    :: fldList            ! field string
     !-----------------------------------------------------------------------
     !
@@ -157,7 +157,10 @@ contains
     !
     ! create the field list for these lai fields...use in shr_strdata_create
     !
-    fldList = shr_string_listCreateField( numLaiFields, laiString )
+    ! The stream must include the active PFTs, including peatland moss (PFT 18)
+    ! in 22-PFT cases.  Keep 16-PFT cases on their original field list.
+    fldList = shr_string_listCreateField( maxpatch_pft - 1, laiString )
+    if (use_moss_understory) fldList = trim(fldList)//':LAI_MOSS_UNDERSTORY'
 
     call shr_strdata_create(sdat_lai,name="laidyn",    &
          pio_subsystem=pio_subsystem,                  &
@@ -210,7 +213,7 @@ contains
     type(canopystate_type) , intent(inout) :: canopystate_vars
     !
     ! !LOCAL VARIABLES:
-    integer :: ivt, p, g, ip, ig, gpft
+    integer :: ivt, p, g, ip, ig, gpft, ip_moss
     integer :: year    ! year (0, ...) for nstep+1
     integer :: mon     ! month (1, ..., 12) for nstep+1
     integer :: day     ! day of month (1, ..., 31) for nstep+1
@@ -223,6 +226,11 @@ contains
     mcdate = year*10000 + mon*100 + day
 
     call shr_strdata_advance(sdat_lai, mcdate, sec, mpicom, 'laidyn')
+    ip_moss = 0
+    if (use_moss_understory) then
+       ip_moss = mct_aVect_indexRA(sdat_lai%avs(1),'LAI_MOSS_UNDERSTORY')
+       if (ip_moss <= 0) call endrun('LAI_MOSS_UNDERSTORY missing from SP LAI stream')
+    end if
 
     do p = bounds%begp, bounds%endp
        ivt = veg_pp%itype(p)
@@ -250,6 +258,11 @@ contains
        else                       ! non-vegetated pft
           canopystate_vars%tlai_patch(p) = 0._r8
        endif
+       canopystate_vars%moss_understory_lai_patch(p) = 0._r8
+       if (use_moss_understory .and. ivt /= noveg) then
+          canopystate_vars%moss_understory_lai_patch(p) = &
+               max(0._r8,sdat_lai%avs(1)%rAttr(ip_moss,ig))
+       end if
     end do
 
   end subroutine lai_interp
@@ -304,7 +317,7 @@ contains
     ! Calculates leaf areas (tlai, elai),  stem areas (tsai, esai) and height (htop).
     !
     ! !USES:
-    use pftvarcon,  only : woody
+    use pftvarcon,  only : woody, nonvascular
     use elm_varctl, only : use_fates_sp
     !
     ! !ARGUMENTS:
@@ -363,6 +376,13 @@ contains
          tsai(p) = timwt(1)*msai2t(p,1) + timwt(2)*msai2t(p,2)
          htop(p) = timwt(1)*mhvt2t(p,1) + timwt(2)*mhvt2t(p,2)
          hbot(p) = timwt(1)*mhvb2t(p,1) + timwt(2)*mhvb2t(p,2)
+         ! Older surface files lack the added Sphagnum PFT height. A zero
+         ! height gives zero aerodynamic roughness when moss LAI is exposed.
+         if (use_humhol .and. nint(nonvascular(veg_pp%itype(p))) == 1 .and. &
+              htop(p) <= 0._r8) then
+            htop(p) = 0.10_r8
+            hbot(p) = 0._r8
+         end if
 
          ! adjust lai and sai for burying by snow. if exposed lai and sai
          ! are less than 0.05, set equal to zero to prevent numerical

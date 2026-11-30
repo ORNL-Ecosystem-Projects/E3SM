@@ -1588,7 +1588,7 @@ contains
     use elm_time_manager , only : get_step_size
     use elm_varcon       , only : secspday
     use elm_varpar       , only : nlevdecomp, ndecomp_pools, ndecomp_cascade_transitions
-    use subgridAveMod    , only : p2c
+    use subgridAveMod    , only : p2c, p2c_bgc_1d_filter
     use tracer_varcon    , only : is_active_betr_bgc
     use MathfuncMod      , only : dot_sum
     use elm_varpar       , only : nlevdecomp_full
@@ -1932,35 +1932,35 @@ contains
 
     ! use p2c routine to get selected column-average patch-level fluxes and states
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%gpp_patch(bounds%begp:bounds%endp), &
          this%gpp_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%ar_patch(bounds%begp:bounds%endp), &
          this%ar_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%npp_patch(bounds%begp:bounds%endp), &
          this%npp_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%vegfire_patch(bounds%begp:bounds%endp), &
          this%vegfire_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%wood_harvestc_patch(bounds%begp:bounds%endp), &
          this%wood_harvestc_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%fire_closs_patch(bounds%begp:bounds%endp), &
          this%fire_closs_p2c_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%litfall_patch(bounds%begp:bounds%endp), &
          this%litfall_col(bounds%begc:bounds%endc))
 
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%hrv_xsmrpool_to_atm_patch(bounds%begp:bounds%endp), &
          this%hrv_xsmrpool_to_atm_col(bounds%begc:bounds%endc))
 
@@ -2522,7 +2522,7 @@ end subroutine CSummary_interface
   ! description
   ! summarize root respiration
 
-  use subgridAveMod    , only: p2c
+  use subgridAveMod    , only: p2c, p2c_bgc_1d_filter
   class(carbonflux_type) :: this  
 
   type(bounds_type), intent(in) :: bounds  
@@ -2547,7 +2547,7 @@ end subroutine CSummary_interface
     this%cpool_livecroot_storage_gr_patch(p) + &
     this%cpool_deadcroot_storage_gr_patch(p)
   enddo  
-    call p2c(bounds, num_soilc, filter_soilc, &
+    call p2c_bgc_1d_filter(bounds, num_soilc, filter_soilc, &
          this%rr_patch(bounds%begp:bounds%endp), &
          this%rr_col(bounds%begc:bounds%endc))
          

@@ -216,6 +216,17 @@ accelerated SOM, not as an independently accelerated equilibrium. Final
 spinup and transient tests are required before evaluating stocks, NEE, or CH4
 emissions scientifically.
 
+In the peatland moss-understory RD path, supplemental P removes P limitation
+from current allocation, so the usual PPOOL reserve resistance cannot rebuild
+an underfilled reserve. During `suplphos='ALL'` spinup, an external P flux now
+relaxes PPOOL toward its existing `nstor` target over the `nstor` timescale
+(at least one year), after subtracting any uptake surplus already destined for
+PPOOL. The refill is included once in
+`SUPPLEMENT_TO_PLANTP` and the ecosystem P input budget, and is diagnosed
+separately as `SUPPLEMENT_TO_PPOOL_RESERVE`. It is zero for nonpeat columns and
+when P supplementation is off. An unsupplemented CNP spinup must still
+establish its own P balance without an external refill.
+
 ## 2. Source baselines inspected
 
 | Tree | Revision inspected | Relevant source |
@@ -2670,3 +2681,67 @@ Chadburn et al. (2022), https://doi.org/10.5194/gmd-15-1633-2022.
 
 McFarlane et al. (2018), https://doi.org/10.1017/RDC.2018.37; Belyea and
 Baird (2006), https://doi.org/10.1890/0012-9615(2006)076[0299:BTLTPB]2.0.CO;2.
+
+### Moss litter as a separate Microbe cascade pool
+
+The Microbe cascade now tracks moss leaf and surrogate fine-root litter in a
+separate `MOSSLITR` pool (index 12) when `use_microbe_methane` is enabled.
+Vascular litter retains the existing LITR1–3 partition. The moss pool has
+direct routes to bacteria, fungi, SOM3, and DOM, using the existing LITR3
+pathway fractions as the initial assumption. Thus its stabilization route is
+the same SOM3 destination as lignin, while its residence time is independent.
+The new pool is included in solid litter totals, vertical transport, C/N/P
+budgets, and C13/C14 pool storage. Restart files from the previous 11-pool
+Microbe structure require a fresh spinup or an explicit migration.
+
+`k_moss_litter` is the moss pool's unconstrained 25 C decomposition rate in
+day-1. The initial value is `0.0009132420091324201 day-1`, a three-year
+e-folding time. This is a provisional model prior rather than a directly
+measured 25 C rate. Test two- to six-year e-folding times against the SPRUCE
+Sphagnum litterbag data and C/N/P stocks and fluxes. The AD spinup multiplier
+is `max(1, 1 / (365 * k_moss_litter))`, about three for the initial value;
+the final-spinup rate is unaccelerated. At the AD-to-final restart transition,
+ELM multiplies an accelerated pool by its AD factor divided by the stored
+layer `SCALARAVG`, following the existing decomposition-pool conversion.
+For the tested moss litter pool this was roughly a twelvefold stock
+conversion because `SCALARAVG` was near 0.25. LITR3 can now use its standard ELM
+turnover rate for vascular lignin without setting moss turnover to that rate.
+The SPRUCE parameter file tracked in `elm-olmt` is
+`parameter_files/clm_params_Peatlands_Microbe_20260924.nc`.
+Relative to the preceding `clm_params_n95f10.nc` case, it changes only
+`k_l3` to the standard ELM value of `0.014098924379501648 day-1` and adds
+`k_moss_litter`; all other existing parameters, including moss `froot_leaf`,
+are retained. It also explicitly records several parameters equal to their
+ELM defaults. The `-bgc_spinup on` CIME build-namelist option must be set
+explicitly for the accelerated-decomposition test; case names alone do not
+enable it.
+
+An immediate soluble pulse from newly senesced moss is not part of this
+change. Moss-to-DOM occurs during decomposition, as it does for LITR1–3. The
+existing DOM production and transport diagnostics include moss-to-DOM in the
+other-litter category.
+
+The initial implementation passed a two-year cold-start Microbe run, a
+one-year run with `do_budgets=.true.`, and a one-year C14 cold-start run. All
+three wrote finite nonzero moss litter C, N, and P restart stocks; the C14
+case also wrote nonzero moss litter C14. The history field and pointer maps
+were expanded from 2500 to 3500 entries because the Microbe-plus-C14 field
+registry exceeded the former capacities. These are smoke tests; litter
+turnover, nutrient release, and peat accumulation still need longer
+comparison runs and calibration against the SPRUCE litterbag data.
+
+The matched 100-year normal-mode plus 10-year final test completed with
+active balance checks. In its final year, moss LAI was 2.24, 1.45, and 0.92
+for the fen, hollow, and hummock, respectively. The earlier parameter-matched
+comparison without this pool had LAI 1.75, 1.25, and 0.91. A separate
+100-year true AD (`spinup_state=1`) plus 10-year normal (`spinup_state=0`)
+chain also completed, with finite scalar averages after year 40 and finite
+C/N/P restart stocks. Its final-year moss LAI was 2.55, 2.14, and 0.77.
+The hollow/hummock-weighted moss LAI and NPP were 1.24 and
+109 g C m-2 yr-1, respectively.
+The true-AD chain accumulated about 16.4 kg C m-2 in moss litter in the
+reported column mean. This large stock needs comparison with observed moss
+and peat inventories before treating the provisional three-year base rate
+as calibrated. The normal-mode comparison and true-AD chain have different
+spinup protocols and should not be interpreted as a controlled treatment
+contrast.

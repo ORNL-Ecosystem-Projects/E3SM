@@ -233,7 +233,7 @@ contains
                if (pi <=  col_pp%npfts(c)) then
                   p = col_pp%pfti(c) + pi - 1
                   do j = 1,nlevdecomp
-                     col_cinput_rootfr(c,j) = col_cinput_rootfr(c,j) + cinput_rootfr(p,j) * veg_pp%wtcol(p)
+                     col_cinput_rootfr(c,j) = col_cinput_rootfr(c,j) + cinput_rootfr(p,j) * veg_pp%bgc_wtcol(p)
                   end do
                end if
             end do

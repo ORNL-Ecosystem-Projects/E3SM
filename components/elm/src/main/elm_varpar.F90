@@ -94,6 +94,7 @@ module elm_varpar
   integer :: i_bacteria
   integer :: i_fungi
   integer :: i_dom
+  integer :: i_moss_lit
 
   integer :: ndecomp_pools
   integer :: ndecomp_cascade_transitions
@@ -255,6 +256,7 @@ contains
     i_bacteria = -1
     i_fungi = -1
     i_dom = -1
+    i_moss_lit = -1
 
     if (use_century_decomp) then
        ndecomp_pools = 7
@@ -264,8 +266,8 @@ contains
        i_lig_lit = 3
        i_cwd = 4
     else if (use_microbe_methane) then
-       ndecomp_pools = 11
-       ndecomp_cascade_transitions = 47
+       ndecomp_pools = 12
+       ndecomp_cascade_transitions = 51
        i_met_lit = 1
        i_cel_lit = 2
        i_lig_lit = 3
@@ -273,6 +275,7 @@ contains
        i_bacteria = 9
        i_fungi = 10
        i_dom = 11
+       i_moss_lit = 12
     else
        ndecomp_pools = 8
        ndecomp_cascade_transitions = 9

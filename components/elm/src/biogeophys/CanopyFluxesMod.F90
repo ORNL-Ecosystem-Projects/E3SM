@@ -14,15 +14,20 @@ module CanopyFluxesMod
   use shr_log_mod           , only : errMsg => shr_log_errMsg
   use abortutils            , only : endrun
   use elm_varctl            , only : iulog, use_cn, use_lch4, use_c13, use_c14, use_fates, use_humhol
-  use elm_varctl            , only : use_prognostic_moss_water
+  use elm_varctl            , only : use_prognostic_moss_water, use_moss_understory, &
+       use_shared_bog_tree_moss_shading, use_shared_bog_shrub_moss_shading, &
+       use_paired_bog_multicanopy, bog_tree_gap_fraction
   use elm_varctl            , only : use_hydrstress, use_finetop_rad
   use elm_varpar            , only : nlevgrnd, nlevsno
   use elm_varcon            , only : namep
   use elm_varcon            , only : mm_epsilon
   use elm_varcon            , only : pa_to_kpa
-  use pftvarcon             , only : crop, nfixer, blower_u0, blower_lambda
+  use pftvarcon             , only : crop, nfixer, blower_u0, blower_lambda, pftname
   use decompMod             , only : bounds_type
-  use PhotosynthesisMod     , only : Photosynthesis, PhotosynthesisTotal, Fractionation, PhotoSynthesisHydraulicStress
+  use PhotosynthesisMod     , only : Photosynthesis, PhotosynthesisTotal, Fractionation, &
+       PhotoSynthesisHydraulicStress, MossUnderstoryFPSN
+  use PeatlandCanopyFluxesMod, only : solve_shared_canopy_air, &
+       find_paired_bog_topounits
   use SoilMoistStressMod    , only : calc_effective_soilporosity, calc_volumetric_h2oliq
   use SoilMoistStressMod    , only : calc_root_moist_stress, set_perchroot_opt
   use SurfaceResistanceMod  , only : do_soilevap_beta
@@ -42,7 +47,8 @@ module CanopyFluxesMod
   use ColumnType            , only : col_pp
   use ColumnDataType        , only : col_es, col_ef, col_ws
   use VegetationType        , only : veg_pp
-  use VegetationDataType    , only : veg_es, veg_ef, veg_ws, veg_wf, veg_cs
+  use VegetationDataType    , only : veg_es, veg_ef, veg_ws, veg_wf, veg_cs, &
+       moss_overlay_dry_mass_kg
 
   !!! using elm_instMod messes with the compilation order
   use elm_instMod           , only : alm_fates, soil_water_retention_curve
@@ -103,7 +109,9 @@ contains
     use SharedParamsMod    , only : moss_water_saturated_suction, &
          moss_water_clapp_hornberger_b, &
          moss_water_content_min, moss_water_content_max, &
-         moss_carbon_fraction_dry_mass
+         moss_carbon_fraction_dry_mass, moss_water_initial_content, &
+         moss_dry_mass_from_lai, moss_water_drainage_threshold, &
+         moss_understory_litter_resistance_fraction, moss_emerged_pond_fraction
     use elm_varcon         , only : c14ratio
     use elm_time_manager   , only : get_curr_date
     use shr_const_mod      , only : SHR_CONST_PI
@@ -144,6 +152,7 @@ contains
     real(r8), parameter :: delmax = 1.0_r8  ! maxchange in  leaf temperature [K]
     real(r8), parameter :: dlemin = 0.1_r8  ! max limit for energy flux convergence [w/m2]
     real(r8), parameter :: dtmin = 0.01_r8  ! max limit for temperature convergence [K]
+    real(r8), parameter :: dqmin = 1.e-8_r8 ! max canopy-air humidity change [kg/kg]
     real(r8), parameter :: dtaumin = 0.01_r8! max limit for stress convergence [Pa]
     integer , parameter :: itmax = 41       ! maximum number of iteration [-]
     integer , parameter :: itmin = 3        ! minimum number of iteration [-]
@@ -230,6 +239,82 @@ contains
     real(r8) :: dc1,dc2                              ! derivative of energy flux [W/m2/K]
     real(r8) :: delt                                 ! temporary
     real(r8) :: delq(bounds%begp:bounds%endp)        ! temporary
+    real(r8) :: qg_lower(bounds%begp:bounds%endp)    ! lower-surface humidity seen by host canopy
+    real(r8) :: qg_lower_soil(bounds%begp:bounds%endp) ! exposed moss/soil component humidity
+    real(r8) :: moss_vapor_factor(bounds%begp:bounds%endp)
+    real(r8) :: moss_exposed(bounds%begp:bounds%endp)
+    real(r8) :: moss_mass
+    real(r8) :: moss_leaf_n_g, moss_leaf_n_per_lai
+    real(r8) :: moss_par, moss_par_local, moss_par_direct, moss_par_diffuse
+    real(r8) :: moss_par_gap, moss_par_shade, moss_gap_direct, moss_gap_diffuse
+    real(r8) :: moss_shade_direct, moss_shade_diffuse
+    real(r8) :: moss_fpsn_gap, moss_fpsn_shade
+    real(r8) :: moss_soil_water_total, moss_liquid_fraction
+    real(r8) :: bog_area(bounds%begg:bounds%endg)
+    real(r8) :: tree_beam_tau(bounds%begg:bounds%endg)
+    real(r8) :: tree_direct_tau(bounds%begg:bounds%endg)
+    real(r8) :: tree_diffuse_tau(bounds%begg:bounds%endg)
+    real(r8) :: shrub_beam_tau(bounds%begt:bounds%endt)
+    real(r8) :: shrub_direct_tau(bounds%begt:bounds%endt)
+    real(r8) :: shrub_diffuse_tau(bounds%begt:bounds%endt)
+    real(r8) :: shrub_beam_tau_bog(bounds%begg:bounds%endg)
+    real(r8) :: shrub_direct_tau_bog(bounds%begg:bounds%endg)
+    real(r8) :: shrub_diffuse_tau_bog(bounds%begg:bounds%endg)
+    real(r8) :: tree_beam_trans(bounds%begg:bounds%endg)
+    real(r8) :: tree_direct_trans(bounds%begg:bounds%endg)
+    real(r8) :: tree_diffuse_trans(bounds%begg:bounds%endg)
+    real(r8) :: shrub_beam_trans(bounds%begt:bounds%endt)
+    real(r8) :: shrub_direct_trans(bounds%begt:bounds%endt)
+    real(r8) :: shrub_diffuse_trans(bounds%begt:bounds%endt)
+    real(r8) :: tree_scattered, shrub_scattered
+    logical  :: paired_bog_topounit(bounds%begt:bounds%endt)
+    logical  :: paired_bog_column(bounds%begc:bounds%endc)
+    logical  :: paired_bog_needs_iteration(bounds%begc:bounds%endc)
+    logical  :: paired_bog_pair_needs_iteration(bounds%begg:bounds%endg)
+    logical  :: multicanopy_tree_patch(bounds%begp:bounds%endp)
+    logical  :: bog_pair_found
+    integer  :: hollow_position
+    integer  :: hummock_position
+    integer  :: topounit_count
+    integer  :: topounit_first
+    integer  :: paired_patch_count
+    integer  :: paired_first_patch
+    real(r8) :: paired_bog_area(bounds%begg:bounds%endg)
+    real(r8) :: paired_patch_weight(bounds%begp:bounds%endp)
+    real(r8) :: paired_heat_conductance(bounds%begp:bounds%endp)
+    real(r8) :: paired_vapor_conductance(bounds%begp:bounds%endp)
+    real(r8) :: paired_leaf_temperature(bounds%begp:bounds%endp)
+    real(r8) :: paired_leaf_humidity(bounds%begp:bounds%endp)
+    real(r8) :: paired_air_heat_conductance
+    real(r8) :: paired_air_vapor_conductance
+    real(r8) :: paired_air_temperature
+    real(r8) :: paired_air_humidity
+    real(r8) :: paired_lower_heat_conductance
+    real(r8) :: paired_lower_vapor_conductance
+    real(r8) :: paired_lower_temperature
+    real(r8) :: paired_lower_humidity
+    real(r8) :: shared_canopy_temperature
+    real(r8) :: shared_canopy_humidity
+    real(r8) :: shared_heat_residual
+    real(r8) :: shared_vapor_residual
+    real(r8) :: paired_heat_total_conductance
+    real(r8) :: paired_vapor_total_conductance
+    real(r8) :: shared_tree_temperature(bounds%begg:bounds%endg)
+    real(r8) :: shared_tree_humidity(bounds%begg:bounds%endg)
+    real(r8) :: shared_tree_temperature_change(bounds%begg:bounds%endg)
+    real(r8) :: shared_tree_humidity_change(bounds%begg:bounds%endg)
+    real(r8) :: local_canopy_temperature(bounds%begc:bounds%endc)
+    real(r8) :: local_canopy_humidity(bounds%begc:bounds%endc)
+    real(r8) :: local_connection_heat(bounds%begc:bounds%endc)
+    real(r8) :: local_connection_vapor(bounds%begc:bounds%endc)
+    real(r8) :: shared_heat_ground_factor(bounds%begc:bounds%endc)
+    real(r8) :: shared_vapor_ground_factor(bounds%begc:bounds%endc)
+    real(r8) :: shared_air_temperature_change(bounds%begc:bounds%endc)
+    real(r8) :: shared_air_humidity_change(bounds%begc:bounds%endc)
+    real(r8) :: multicanopy_wta(bounds%begp:bounds%endp)
+    real(r8) :: multicanopy_wtl(bounds%begp:bounds%endp)
+    real(r8) :: multicanopy_wtaq(bounds%begp:bounds%endp)
+    real(r8) :: multicanopy_wtlq(bounds%begp:bounds%endp)
     real(r8) :: del(bounds%begp:bounds%endp)         ! absolute change in leaf temp in current iteration [K]
     real(r8) :: del2(bounds%begp:bounds%endp)        ! change in leaf temperature in previous iteration [K]
     real(r8) :: dele(bounds%begp:bounds%endp)        ! change in latent heat flux from leaf [K]
@@ -279,7 +364,7 @@ contains
     integer  :: fnold                                ! temporary copy of pft count
     integer  :: f                                    ! filter index
     logical  :: found                                ! error flag for canopy above forcing hgt
-    integer  :: index                                ! patch index for error
+    integer  :: error_pft_index                      ! patch index for error
     real(r8) :: egvf                                 ! effective green vegetation fraction
     real(r8) :: lt                                   ! elai+esai
     real(r8) :: ri                                   ! stability parameter for under canopy air (unitless)
@@ -287,6 +372,7 @@ contains
     real(r8) :: ricsoilc                             ! modified transfer coefficient under dense canopy (unitless)
     real(r8) :: snow_depth_c                         ! critical snow depth to cover plant litter (m)
     real(r8) :: rdl                                  ! dry litter layer resistance for water vapor  (s/m)
+    real(r8) :: rdl_lower                            ! effective lower-surface litter resistance (s/m)
     real(r8) :: elai_dl                              ! exposed (dry) plant litter area index
     real(r8) :: fsno_dl                              ! effective snow cover over plant litter
     real(r8) :: dayl_factor(bounds%begp:bounds%endp) ! scalar (0-1) for daylength effect on Vcmax
@@ -370,6 +456,7 @@ contains
          lbl_rsc_h2o          => canopystate_vars%lbl_rsc_h2o_patch        , & ! Output: [real(r8) (:)   ] laminar boundary layer resistance for h2o
          frac_veg_nosno       => canopystate_vars%frac_veg_nosno_patch     , & ! Input:  [integer  (:)   ]  fraction of vegetation not covered by snow (0 OR 1) [-]
          elai                 => canopystate_vars%elai_patch               , & ! Input:  [real(r8) (:)   ]  one-sided leaf area index with burying by snow
+         tlai                 => canopystate_vars%tlai_patch               , & ! Input:  [real(r8) (:)   ]  one-sided leaf area index without snow burial
          esai                 => canopystate_vars%esai_patch               , & ! Input:  [real(r8) (:)   ]  one-sided stem area index with burying by snow
          laisun               => canopystate_vars%laisun_patch             , & ! Input:  [real(r8) (:)   ]  sunlit leaf area
          laisha               => canopystate_vars%laisha_patch             , & ! Input:  [real(r8) (:)   ]  shaded leaf area
@@ -411,6 +498,7 @@ contains
          t_ref2m_r            => veg_es%t_ref2m_r            , & ! Output: [real(r8) (:)   ]  Rural 2 m height surface air temperature (Kelvin)
 
          frac_h2osfc          => col_ws%frac_h2osfc           , & ! Input:  [real(r8) (:)   ]  fraction of surface water
+         h2osfc               => col_ws%h2osfc                , & ! Input:  [real(r8) (:)   ]  pond depth (mm)
          fwet                 => veg_ws%fwet                , & ! Input:  [real(r8) (:)   ]  fraction of canopy that is wet (0 to 1)
          fdry                 => veg_ws%fdry                , & ! Input:  [real(r8) (:)   ]  fraction of foliage that is green and dry [-]
          frac_sno             => col_ws%frac_sno_eff          , & ! Input:  [real(r8) (:)   ]  fraction of ground covered by snow (0 to 1)
@@ -490,6 +578,12 @@ contains
       call get_curr_date(yr, mon, day, sec)
       !yr = year_curr; mon = mon_curr; day = day_curr;
       time = secs_curr;
+
+#ifdef _OPENACC
+      if (use_paired_bog_multicanopy) then
+         call endrun('use_paired_bog_multicanopy is not yet supported with OpenACC')
+      end if
+#endif
 
       irrig_nsteps_per_day = ((irrig_length + (dtime - 1))/dtime)  ! round up
       ! First - set the following values over points where frac vegetation covered by snow is zero
@@ -713,6 +807,41 @@ contains
          t = veg_pp%topounit(p)
          g = veg_pp%gridcell(p)
 
+         qg_lower(p) = qg(c)
+         qg_lower_soil(p) = qg_soil(c)
+         moss_vapor_factor(p) = 1._r8
+         moss_exposed(p) = 0._r8
+         if (use_moss_understory .and. veg_pp%is_on_soil_col(p) .and. &
+              top_pp%peat_depth(t) > 0._r8 .and. &
+              nint(veg_vp%nonvascular(veg_pp%itype(p))) /= 1 .and. &
+              canopystate_vars%moss_understory_lai_patch(p) > 0._r8) then
+            ! frac_sno aliases frac_sno_eff in this routine, matching
+            ! the effective snow fraction used by the water budget.
+            moss_exposed(p) = max(0._r8,1._r8-frac_sno(c)-frac_h2osfc(c)) + &
+                 moss_emerged_pond_fraction(frac_h2osfc(c), h2osfc(c), col_pp%micro_sigma(c))
+            if (use_cn) then
+               moss_mass = moss_overlay_dry_mass_kg(c)
+            else
+               moss_mass = moss_dry_mass_from_lai( &
+                    canopystate_vars%moss_understory_lai_patch(p),slatop(18), &
+                    veg_vp%froot_leaf(18))
+            end if
+            ! The host is vascular, so the stand-alone moss water-content
+            ! branch below does not run. Diagnose its separate moss content
+            ! directly from the understory store and prescribed SP dry mass.
+            h2o_moss_wc(p) = min(moss_water_content_max, &
+                 max(0._r8,h2o_moss_storage(p)) / max(moss_mass,1.e-12_r8))
+            ! Keep the ELM ground humidity boundary while the coupled
+            ! moss/soil vapor partition is developed. The living-moss
+            ! water store still controls the lower-surface conductance.
+            qg_lower_soil(p) = qg_soil(c)
+            qg_lower(p) = qg(c)
+            moss_vapor_factor(p) = max(0._r8,min(1._r8, &
+                 veg_ws%h2o_moss_storage(p) / &
+                 max(1.e-12_r8,moss_mass*moss_water_drainage_threshold)))
+            if (t_soisno(c,1) < tfrz) moss_vapor_factor(p) = 0._r8
+         end if
+
          ! Net absorbed longwave radiation by canopy and ground
          ! =air+bir*t_veg**4+cir*t_grnd(c)**4
 
@@ -744,7 +873,7 @@ contains
          nmozsgn(p) = 0
 
          taf(p) = (t_grnd(c) + thm(p))/2._r8
-         qaf(p) = (forc_q(t)+qg(c))/2._r8
+         qaf(p) = (forc_q(t)+qg_lower(p))/2._r8
 
          ! Initialize winds for iteration.
          ublow(p) = 0._r8
@@ -768,7 +897,7 @@ contains
 
          dth(p) = thm(p)-taf(p)
          dqh(p) = forc_q(t)-qaf(p)
-         delq(p) = qg(c) - qaf(p)
+         delq(p) = qg_lower(p) - qaf(p)
          dthv(p) = dth(p)*(1._r8+0.61_r8*forc_q(t))+0.61_r8*forc_th(t)*dqh(p)
          zldis(p) = forc_hgt_u_patch(p) - displa(p)
 
@@ -776,7 +905,7 @@ contains
          ! Check to see if the forcing height is below the canopy height
          if (zldis(p) < 0._r8) then
             found = .true.
-            index = p
+            error_pft_index = p
          end if
 
       end do
@@ -785,7 +914,7 @@ contains
          if ( .not. use_fates ) then
 #ifndef _OPENACC
             write(iulog,*)'Error: Forcing height is below canopy height for pft index '
-            call endrun(decomp_index=index, elmlevel=namep, msg=errmsg(__FILE__, __LINE__))
+            call endrun(decomp_index=error_pft_index, elmlevel=namep, msg=errmsg(__FILE__, __LINE__))
 #endif
          end if
       end if
@@ -806,6 +935,84 @@ contains
       itlef = 1
       fnorig = fn
       fporig(1:fn) = filterp(1:fn)
+
+      ! Build the multi-canopy topology from the full active patch set before
+      ! the convergence filter starts removing patches. The new pathway is
+      ! restricted to an unambiguous pair of peat-bearing bog topounits;
+      ! fen, upland, isolated-bog, and multi-bog configurations retain the
+      ! legacy patch-local solve.
+      paired_bog_topounit = .false.
+      paired_bog_column = .false.
+      paired_bog_area = 0._r8
+      if (use_paired_bog_multicanopy) then
+         do g = bounds%begg, bounds%endg
+            topounit_first = grc_pp%topi(g)
+            topounit_count = grc_pp%topf(g) - topounit_first + 1
+            if (topounit_count <= 0) cycle
+            call find_paired_bog_topounits(topounit_count, &
+                 top_pp%active(topounit_first:grc_pp%topf(g)), &
+                 top_pp%is_bog(topounit_first:grc_pp%topf(g)), &
+                 top_pp%peat_depth(topounit_first:grc_pp%topf(g)) > 0._r8, &
+                 top_pp%wtgcell(topounit_first:grc_pp%topf(g)), &
+                 top_pp%elevation(topounit_first:grc_pp%topf(g)), &
+                 bog_pair_found, hollow_position, hummock_position)
+            if (bog_pair_found) then
+               paired_bog_topounit(topounit_first+hollow_position-1) = .true.
+               paired_bog_topounit(topounit_first+hummock_position-1) = .true.
+               paired_bog_area(g) = &
+                    top_pp%wtgcell(topounit_first+hollow_position-1) + &
+                    top_pp%wtgcell(topounit_first+hummock_position-1)
+            end if
+         end do
+         do c = bounds%begc, bounds%endc
+            t = col_pp%topounit(c)
+            paired_bog_column(c) = paired_bog_topounit(t)
+         end do
+      end if
+      multicanopy_tree_patch = .false.
+      do f = 1, fnorig
+         p = fporig(f)
+         c = veg_pp%column(p)
+         if (.not. paired_bog_column(c)) cycle
+         multicanopy_tree_patch(p) = &
+              veg_vp%woody(veg_pp%itype(p)) == 1._r8 .and. &
+              index(trim(pftname(veg_pp%itype(p))), '_tree') > 0
+      end do
+      multicanopy_wta = 0._r8
+      multicanopy_wtl = 0._r8
+      multicanopy_wtaq = 0._r8
+      multicanopy_wtlq = 0._r8
+      shared_heat_ground_factor = 1._r8
+      shared_vapor_ground_factor = 1._r8
+      shared_air_temperature_change = 0._r8
+      shared_air_humidity_change = 0._r8
+      shared_tree_temperature_change = 0._r8
+      shared_tree_humidity_change = 0._r8
+      local_connection_heat = 0._r8
+      local_connection_vapor = 0._r8
+      local_canopy_temperature = 0._r8
+      local_canopy_humidity = 0._r8
+      shared_tree_temperature = 0._r8
+      shared_tree_humidity = 0._r8
+      do c = bounds%begc, bounds%endc
+         if (.not. paired_bog_column(c)) cycle
+         local_canopy_temperature(c) = t_grnd(c)
+         p = col_pp%pfti(c)
+         if (p >= bounds%begp .and. p <= bounds%endp) then
+            local_canopy_humidity(c) = qg_lower(p)
+         end if
+      end do
+      do g = bounds%begg, bounds%endg
+         if (paired_bog_area(g) <= 0._r8) cycle
+         do f = 1, fnorig
+            p = fporig(f)
+            if (veg_pp%gridcell(p) /= g .or. &
+                 .not. multicanopy_tree_patch(p)) cycle
+            shared_tree_temperature(g) = thm(p)
+            shared_tree_humidity(g) = forc_q(veg_pp%topounit(p))
+            exit
+         end do
+      end do
 
       ! Begin stability iteration
       event = 'can_iter'
@@ -918,8 +1125,17 @@ contains
                   ! dry mass, matching the units expected by the historical
                   ! Sphagnum water-response equation.
                   moss_storage_min = 0._r8
-                  moss_biomass_kg = max(0._r8, veg_cs%totvegc(p)) * &
-                       1.e-3_r8 / moss_carbon_fraction_dry_mass
+                  if (use_cn) then
+                     moss_biomass_kg = max(0._r8, veg_cs%totvegc(p)) * &
+                          1.e-3_r8 / moss_carbon_fraction_dry_mass
+                  else
+                     moss_biomass_kg = moss_dry_mass_from_lai( &
+                          tlai(p), slatop(veg_pp%itype(p)), &
+                          veg_vp%froot_leaf(veg_pp%itype(p)))
+                     if (h2o_moss_storage(p) < 0._r8) then
+                        h2o_moss_storage(p) = moss_biomass_kg * moss_water_initial_content
+                     end if
+                  end if
                   if (moss_biomass_kg > 1.e-12_r8) then
                      moss_water_ratio = max(moss_storage_min, &
                           h2o_moss_storage(p)) / moss_biomass_kg
@@ -938,7 +1154,15 @@ contains
                   h2o_moss_storage(p) = 0._r8
                   moss_water_potential(p) = 0._r8
                end if
-               if (elai(p) > 0._r8) then
+               if (use_prognostic_moss_water) then
+                  ! Keep the diagnostic consistent with the biomass used by
+                  ! the prognostic store, including when snow buries the LAI.
+                  if (moss_biomass_kg > 1.e-12_r8) then
+                     h2o_moss_wc(p) = h2o_moss_inter(p) + h2ocan(p) / moss_biomass_kg
+                  else
+                     h2o_moss_wc(p) = 0._r8
+                  end if
+               else if (elai(p) > 0._r8) then
                   h2o_moss_wc(p) = h2o_moss_inter(p) + h2ocan(p) / &
                        (elai(p) / slatop(veg_pp%itype(p)) * 2._r8 / 1000._r8)
                else
@@ -1116,12 +1340,29 @@ contains
             if (delq(p) < 0._r8) then  !dew. Do not apply beta for negative flux (follow old rsoil)
                wtgq(p) = frac_veg_nosno(p)/(raw(p,below_canopy)+rdl)
             else
-               if (do_soilevap_beta()) then
-                  wtgq(p) = soilbeta(c)*frac_veg_nosno(p)/(raw(p,below_canopy)+rdl)
+               if (moss_exposed(p) > 0._r8) then
+                  ! A living moss carpet need not carry the full generic dry
+                  ! litter resistance. Scale that resistance only over its
+                  ! exposed fraction; one recovers the previous conductance.
+                  rdl_lower = rdl * (1._r8 - moss_exposed(p) * &
+                       (1._r8 - moss_understory_litter_resistance_fraction))
+                  wtgq(p) = frac_veg_nosno(p) * &
+                       (1._r8-moss_exposed(p)*(1._r8-moss_vapor_factor(p))) / &
+                       (raw(p,below_canopy)+rdl_lower)
+               else if (do_soilevap_beta()) then
+                     wtgq(p) = soilbeta(c)*frac_veg_nosno(p)/(raw(p,below_canopy)+rdl)
                endif
             end if
 
             wtsqi   = 1._r8/(wtaq+wtlq+wtgq(p))
+
+            ! Retain the dimensional conductances for the optional shared
+            ! canopy-air closure. Values for converged patches remain valid
+            ! while the legacy iteration filter shrinks.
+            multicanopy_wta(p) = wta
+            multicanopy_wtl(p) = wtl
+            multicanopy_wtaq(p) = wtaq
+            multicanopy_wtlq(p) = wtlq
 
             wtgq0    = wtgq(p)*wtsqi      ! ground
             wtlq0(p) = wtlq*wtsqi         ! leaf
@@ -1133,8 +1374,13 @@ contains
             dc1 = forc_rho(t)*cpair*wtl
             dc2 = hvap*forc_rho(t)*wtlq
 
-            efsh   = dc1*(wtga*t_veg(p)-wtg0*t_grnd(c)-wta0(p)*thm(p))
-            efe(p) = dc2*(wtgaq*qsatl(p)-wtgq0*qg(c)-wtaq0(p)*forc_q(t))
+            if (paired_bog_column(c)) then
+               efsh = dc1*(t_veg(p)-taf(p))
+               efe(p) = dc2*(qsatl(p)-qaf(p))
+            else
+               efsh = dc1*(wtga*t_veg(p)-wtg0*t_grnd(c)-wta0(p)*thm(p))
+               efe(p) = dc2*(wtgaq*qsatl(p)-wtgq0*qg_lower(p)-wtaq0(p)*forc_q(t))
+            end if
 
             ! Evaporation flux from foliage
 
@@ -1149,9 +1395,15 @@ contains
                  +(1._r8-frac_sno(c)-frac_h2osfc(c))*t_soisno(c,1)**4 &
                  +frac_h2osfc(c)*t_h2osfc(c)**4)
 
-            dt_veg(p) = (sabv(p) + air(p) + bir(p)*t_veg(p)**4 + &
-                 cir(p)*lw_grnd - efsh - efe(p)) / &
-                 (- 4._r8*bir(p)*t_veg(p)**3 +dc1*wtga +dc2*wtgaq*qsatldT(p))
+            if (paired_bog_column(c)) then
+               dt_veg(p) = (sabv(p) + air(p) + bir(p)*t_veg(p)**4 + &
+                    cir(p)*lw_grnd - efsh - efe(p)) / &
+                    (-4._r8*bir(p)*t_veg(p)**3 + dc1 + dc2*qsatldT(p))
+            else
+               dt_veg(p) = (sabv(p) + air(p) + bir(p)*t_veg(p)**4 + &
+                    cir(p)*lw_grnd - efsh - efe(p)) / &
+                    (-4._r8*bir(p)*t_veg(p)**3 + dc1*wtga + dc2*wtgaq*qsatldT(p))
+            end if
             t_veg(p) = tlbef(p) + dt_veg(p)
             dels = dt_veg(p)
             del(p)  = abs(dels)
@@ -1159,10 +1411,17 @@ contains
             if (del(p) > delmax) then
                dt_veg(p) = delmax*dels/del(p)
                t_veg(p) = tlbef(p) + dt_veg(p)
-               err(p) = sabv(p) + air(p) + bir(p)*tlbef(p)**3*(tlbef(p) + &
-                    4._r8*dt_veg(p)) + cir(p)*lw_grnd - &
-                    (efsh + dc1*wtga*dt_veg(p)) - (efe(p) + &
-                    dc2*wtgaq*qsatldT(p)*dt_veg(p))
+               if (paired_bog_column(c)) then
+                  err(p) = sabv(p) + air(p) + bir(p)*tlbef(p)**3*(tlbef(p) + &
+                       4._r8*dt_veg(p)) + cir(p)*lw_grnd - &
+                       (efsh + dc1*dt_veg(p)) - &
+                       (efe(p) + dc2*qsatldT(p)*dt_veg(p))
+               else
+                  err(p) = sabv(p) + air(p) + bir(p)*tlbef(p)**3*(tlbef(p) + &
+                       4._r8*dt_veg(p)) + cir(p)*lw_grnd - &
+                       (efsh + dc1*wtga*dt_veg(p)) - (efe(p) + &
+                       dc2*wtgaq*qsatldT(p)*dt_veg(p))
+               end if
             end if
 
             ! Fluxes from leaves to canopy space
@@ -1170,8 +1429,13 @@ contains
             ! result in an imbalance in "hvap*qflx_evap_veg" and
             ! "efe + dc2*wtgaq*qsatdt_veg"
 
-            efpot = forc_rho(t)*wtl*(wtgaq*(qsatl(p)+qsatldT(p)*dt_veg(p)) &
-                 -wtgq0*qg(c)-wtaq0(p)*forc_q(t))
+            if (paired_bog_column(c)) then
+               efpot = forc_rho(t)*wtl * &
+                    (qsatl(p)+qsatldT(p)*dt_veg(p)-qaf(p))
+            else
+               efpot = forc_rho(t)*wtl*(wtgaq*(qsatl(p)+qsatldT(p)*dt_veg(p)) &
+                    -wtgq0*qg_lower(p)-wtaq0(p)*forc_q(t))
+            end if
             qflx_evap_veg(p) = rpp*efpot
 
             ! Calculation of evaporative potentials (efpot) and
@@ -1209,7 +1473,11 @@ contains
 
             ! The energy loss due to above two limits is added to
             ! the sensible heat flux.
-            eflx_sh_veg(p) = efsh + dc1*wtga*dt_veg(p) + err(p) + erre + hvap*ecidif
+            if (paired_bog_column(c)) then
+               eflx_sh_veg(p) = efsh + dc1*dt_veg(p) + err(p) + erre + hvap*ecidif
+            else
+               eflx_sh_veg(p) = efsh + dc1*wtga*dt_veg(p) + err(p) + erre + hvap*ecidif
+            end if
 
             ! Re-calculate saturated vapor pressure, specific humidity, and their
             ! derivatives at the leaf surface
@@ -1220,15 +1488,17 @@ contains
             ! temperature, canopy vapor pressure, aerodynamic temperature, and
             ! Monin-Obukhov stability parameter for next iteration.
 
-            taf(p) = wtg0*t_grnd(c) + wta0(p)*thm(p) + wtl0(p)*t_veg(p)
-            qaf(p) = wtlq0(p)*qsatl(p) + wtgq0*qg(c) + forc_q(t)*wtaq0(p)
+            if (.not. paired_bog_column(c)) then
+               taf(p) = wtg0*t_grnd(c) + wta0(p)*thm(p) + wtl0(p)*t_veg(p)
+               qaf(p) = wtlq0(p)*qsatl(p) + wtgq0*qg_lower(p) + forc_q(t)*wtaq0(p)
+            end if
 
             ! Update Obukhov length scale and wind speed including the
             ! stability effect
 
             dth(p) = thm(p)-taf(p)
             dqh(p) = forc_q(t)-qaf(p)
-            delq(p) = wtalq(p)*qg(c)-wtlq0(p)*qsatl(p)-wtaq0(p)*forc_q(t)
+            delq(p) = wtalq(p)*qg_lower(p)-wtlq0(p)*qsatl(p)-wtaq0(p)*forc_q(t)
 
             tstar = temp1(p)*dth(p)
             qstar = temp2(p)*dqh(p)
@@ -1257,6 +1527,251 @@ contains
 
          end do   ! end of filtered pft loop
 
+         if (use_paired_bog_multicanopy) then
+            ! First close a local shrub/understory air node in each paired-bog
+            ! column. Tree foliage is deliberately excluded from this node.
+            ! The upper boundary is the shared tree-overstory node from the
+            ! previous nonlinear iteration; the lower boundary contains all
+            ! local ground conductances, including the ground beneath tree
+            ! host patches. This keeps soil energy local while allowing the
+            ! overstory to span the complete hummock/hollow pair.
+            do c = bounds%begc, bounds%endc
+               if (.not. paired_bog_column(c)) cycle
+               t = col_pp%topounit(c)
+               g = col_pp%gridcell(c)
+
+               paired_patch_count = 0
+               paired_first_patch = 0
+               paired_air_heat_conductance = 0._r8
+               paired_air_vapor_conductance = 0._r8
+               paired_air_temperature = 0._r8
+               paired_air_humidity = 0._r8
+               paired_lower_heat_conductance = 0._r8
+               paired_lower_vapor_conductance = 0._r8
+               paired_lower_temperature = 0._r8
+               paired_lower_humidity = 0._r8
+
+               do f = 1, fnorig
+                  p = fporig(f)
+                  if (veg_pp%column(p) /= c .or. veg_pp%wtcol(p) <= 0._r8) cycle
+                  if (.not. multicanopy_tree_patch(p)) then
+                     paired_patch_count = paired_patch_count + 1
+                     if (paired_patch_count == 1) paired_first_patch = p
+                     paired_patch_weight(paired_patch_count) = veg_pp%wtcol(p)
+                     paired_heat_conductance(paired_patch_count) = &
+                          paired_patch_weight(paired_patch_count) * multicanopy_wtl(p)
+                     paired_vapor_conductance(paired_patch_count) = &
+                          paired_patch_weight(paired_patch_count) * multicanopy_wtlq(p)
+                     paired_leaf_temperature(paired_patch_count) = t_veg(p)
+                     paired_leaf_humidity(paired_patch_count) = qsatl(p)
+                     paired_air_heat_conductance = paired_air_heat_conductance + &
+                          paired_patch_weight(paired_patch_count) * multicanopy_wta(p)
+                     paired_air_vapor_conductance = paired_air_vapor_conductance + &
+                          paired_patch_weight(paired_patch_count) * multicanopy_wtaq(p)
+                  end if
+                  paired_lower_heat_conductance = paired_lower_heat_conductance + &
+                       veg_pp%wtcol(p) * wtg(p)
+                  paired_lower_vapor_conductance = paired_lower_vapor_conductance + &
+                       veg_pp%wtcol(p) * wtgq(p)
+                  paired_lower_temperature = paired_lower_temperature + &
+                       veg_pp%wtcol(p) * wtg(p) * &
+                       t_grnd(c)
+                  paired_lower_humidity = paired_lower_humidity + &
+                       veg_pp%wtcol(p) * wtgq(p) * qg_lower(p)
+               end do
+
+               ! The local-to-overstory connection is accumulated once here
+               ! and reused with the opposite sign in the pair-wide tree
+               ! solve below. This reciprocal conductance is the conservation
+               ! contract between the two canopy levels.
+               local_connection_heat(c) = paired_air_heat_conductance
+               local_connection_vapor(c) = paired_air_vapor_conductance
+               paired_air_temperature = shared_tree_temperature(g)
+               paired_air_humidity = shared_tree_humidity(g)
+               if (paired_lower_heat_conductance > 0._r8) then
+                  paired_lower_temperature = paired_lower_temperature / &
+                       paired_lower_heat_conductance
+               else
+                  paired_lower_temperature = t_grnd(c)
+               end if
+               if (paired_lower_vapor_conductance > 0._r8) then
+                  paired_lower_humidity = paired_lower_humidity / &
+                       paired_lower_vapor_conductance
+               else
+                  paired_lower_humidity = forc_q(t)
+               end if
+
+               call solve_shared_canopy_air(paired_patch_count, &
+                    paired_heat_conductance(1:paired_patch_count), &
+                    paired_vapor_conductance(1:paired_patch_count), &
+                    paired_leaf_temperature(1:paired_patch_count), &
+                    paired_leaf_humidity(1:paired_patch_count), &
+                    paired_lower_heat_conductance, paired_lower_vapor_conductance, &
+                    paired_lower_temperature, paired_lower_humidity, &
+                    paired_air_heat_conductance, paired_air_vapor_conductance, &
+                    paired_air_temperature, paired_air_humidity, &
+                    shared_canopy_temperature, shared_canopy_humidity, &
+                    shared_heat_residual, shared_vapor_residual)
+
+               shared_air_temperature_change(c) = &
+                    abs(shared_canopy_temperature-local_canopy_temperature(c))
+               shared_air_humidity_change(c) = &
+                    abs(shared_canopy_humidity-local_canopy_humidity(c))
+               local_canopy_temperature(c) = shared_canopy_temperature
+               local_canopy_humidity(c) = shared_canopy_humidity
+               paired_heat_total_conductance = paired_air_heat_conductance + &
+                    paired_lower_heat_conductance + &
+                    sum(paired_heat_conductance(1:paired_patch_count))
+               paired_vapor_total_conductance = paired_air_vapor_conductance + &
+                    paired_lower_vapor_conductance + &
+                    sum(paired_vapor_conductance(1:paired_patch_count))
+               if (paired_heat_total_conductance > 0._r8) then
+                  shared_heat_ground_factor(c) = max(0._r8, min(1._r8, &
+                       1._r8-paired_lower_heat_conductance/ &
+                       paired_heat_total_conductance))
+               end if
+               if (paired_vapor_total_conductance > 0._r8) then
+                  shared_vapor_ground_factor(c) = max(0._r8, min(1._r8, &
+                       1._r8-paired_lower_vapor_conductance/ &
+                       paired_vapor_total_conductance))
+               end if
+               do f = 1, fnorig
+                  p = fporig(f)
+                  if (veg_pp%column(p) /= c .or. veg_pp%wtcol(p) <= 0._r8 .or. &
+                       multicanopy_tree_patch(p)) cycle
+                  taf(p) = local_canopy_temperature(c)
+                  qaf(p) = local_canopy_humidity(c)
+                  dth(p) = thm(p)-taf(p)
+                  dqh(p) = forc_q(t)-qaf(p)
+                  delq(p) = qg_lower(p)-qaf(p)
+                  dthv(p) = dth(p)*(1._r8+0.61_r8*forc_q(t)) + &
+                       0.61_r8*forc_th(t)*dqh(p)
+               end do
+            end do
+
+            ! Now close one tree-overstory air node across the complete
+            ! hummock/hollow pair. Tree leaf and atmospheric conductances are
+            ! normalized by pair area. Each local understory node enters as a
+            ! lower boundary through the exact reciprocal conductance used in
+            ! its local solve above; no tree energy is assigned to an
+            ! arbitrary soil column.
+            do g = bounds%begg, bounds%endg
+               if (paired_bog_area(g) <= 0._r8) cycle
+               paired_patch_count = 0
+               paired_first_patch = 0
+               paired_air_heat_conductance = 0._r8
+               paired_air_vapor_conductance = 0._r8
+               paired_air_temperature = 0._r8
+               paired_air_humidity = 0._r8
+               paired_lower_heat_conductance = 0._r8
+               paired_lower_vapor_conductance = 0._r8
+               paired_lower_temperature = 0._r8
+               paired_lower_humidity = 0._r8
+
+               do f = 1, fnorig
+                  p = fporig(f)
+                  if (veg_pp%gridcell(p) /= g .or. veg_pp%wtgcell(p) <= 0._r8 .or. &
+                       .not. multicanopy_tree_patch(p)) cycle
+                  paired_patch_count = paired_patch_count + 1
+                  if (paired_patch_count == 1) paired_first_patch = p
+                  paired_patch_weight(paired_patch_count) = &
+                       veg_pp%wtgcell(p) / paired_bog_area(g)
+                  paired_heat_conductance(paired_patch_count) = &
+                       paired_patch_weight(paired_patch_count) * multicanopy_wtl(p)
+                  paired_vapor_conductance(paired_patch_count) = &
+                       paired_patch_weight(paired_patch_count) * multicanopy_wtlq(p)
+                  paired_leaf_temperature(paired_patch_count) = t_veg(p)
+                  paired_leaf_humidity(paired_patch_count) = qsatl(p)
+                  paired_air_heat_conductance = paired_air_heat_conductance + &
+                       paired_patch_weight(paired_patch_count) * multicanopy_wta(p)
+                  paired_air_vapor_conductance = paired_air_vapor_conductance + &
+                       paired_patch_weight(paired_patch_count) * multicanopy_wtaq(p)
+                  paired_air_temperature = paired_air_temperature + &
+                       paired_patch_weight(paired_patch_count) * multicanopy_wta(p) * thm(p)
+                  paired_air_humidity = paired_air_humidity + &
+                       paired_patch_weight(paired_patch_count) * multicanopy_wtaq(p) * &
+                       forc_q(veg_pp%topounit(p))
+               end do
+               do c = bounds%begc, bounds%endc
+                  if (.not. paired_bog_column(c) .or. col_pp%gridcell(c) /= g) cycle
+                  paired_lower_heat_conductance = paired_lower_heat_conductance + &
+                       col_pp%wtgcell(c) / paired_bog_area(g) * local_connection_heat(c)
+                  paired_lower_vapor_conductance = paired_lower_vapor_conductance + &
+                       col_pp%wtgcell(c) / paired_bog_area(g) * local_connection_vapor(c)
+                  paired_lower_temperature = paired_lower_temperature + &
+                       col_pp%wtgcell(c) / paired_bog_area(g) * &
+                       local_connection_heat(c) * local_canopy_temperature(c)
+                  paired_lower_humidity = paired_lower_humidity + &
+                       col_pp%wtgcell(c) / paired_bog_area(g) * &
+                       local_connection_vapor(c) * local_canopy_humidity(c)
+               end do
+
+               if (paired_patch_count <= 0) cycle
+               if (paired_air_heat_conductance > 0._r8) then
+                  paired_air_temperature = paired_air_temperature / &
+                       paired_air_heat_conductance
+               else
+                  paired_air_temperature = thm(paired_first_patch)
+               end if
+               if (paired_air_vapor_conductance > 0._r8) then
+                  paired_air_humidity = paired_air_humidity / &
+                       paired_air_vapor_conductance
+               else
+                  paired_air_humidity = forc_q(veg_pp%topounit(paired_first_patch))
+               end if
+               if (paired_lower_heat_conductance > 0._r8) then
+                  paired_lower_temperature = paired_lower_temperature / &
+                       paired_lower_heat_conductance
+               else
+                  paired_lower_temperature = paired_air_temperature
+               end if
+               if (paired_lower_vapor_conductance > 0._r8) then
+                  paired_lower_humidity = paired_lower_humidity / &
+                       paired_lower_vapor_conductance
+               else
+                  paired_lower_humidity = paired_air_humidity
+               end if
+
+               call solve_shared_canopy_air(paired_patch_count, &
+                    paired_heat_conductance(1:paired_patch_count), &
+                    paired_vapor_conductance(1:paired_patch_count), &
+                    paired_leaf_temperature(1:paired_patch_count), &
+                    paired_leaf_humidity(1:paired_patch_count), &
+                    paired_lower_heat_conductance, paired_lower_vapor_conductance, &
+                    paired_lower_temperature, paired_lower_humidity, &
+                    paired_air_heat_conductance, paired_air_vapor_conductance, &
+                    paired_air_temperature, paired_air_humidity, &
+                    shared_canopy_temperature, shared_canopy_humidity, &
+                    shared_heat_residual, shared_vapor_residual)
+
+               shared_tree_temperature_change(g) = &
+                    abs(shared_canopy_temperature - shared_tree_temperature(g))
+               shared_tree_humidity_change(g) = &
+                    abs(shared_canopy_humidity - shared_tree_humidity(g))
+               shared_tree_temperature(g) = shared_canopy_temperature
+               shared_tree_humidity(g) = shared_canopy_humidity
+
+               do f = 1, fnorig
+                  p = fporig(f)
+                  if (veg_pp%gridcell(p) /= g .or. veg_pp%wtgcell(p) <= 0._r8) cycle
+                  t = veg_pp%topounit(p)
+                  c = veg_pp%column(p)
+                  if (multicanopy_tree_patch(p)) then
+                     taf(p) = shared_canopy_temperature
+                     qaf(p) = shared_canopy_humidity
+                  else
+                     taf(p) = local_canopy_temperature(c)
+                     qaf(p) = local_canopy_humidity(c)
+                  end if
+                  dth(p) = thm(p) - taf(p)
+                  dqh(p) = forc_q(t) - qaf(p)
+                  delq(p) = qg_lower(p) - qaf(p)
+                  dthv(p) = dth(p)*(1._r8+0.61_r8*forc_q(t)) + &
+                       0.61_r8*forc_th(t)*dqh(p)
+               end do
+            end do
+         end if
+
          do f = 1, fn
            p = filterp(f)
            t = veg_pp%topounit(p)
@@ -1275,11 +1790,46 @@ contains
                num_iter(p) = real(itlef,r8)
             end do
             fnold = fn
+            paired_bog_needs_iteration = .false.
+            paired_bog_pair_needs_iteration = .false.
+            if (use_paired_bog_multicanopy) then
+               do f = 1, fnold
+                  p = filterp(f)
+                  c = veg_pp%column(p)
+                  if (.not. paired_bog_column(c)) cycle
+                  if (.not. (det(p) < dtmin .and. dele(p) < dlemin) .or. &
+                       (implicit_stress .and. abs(tau_diff(p)) >= dtaumin)) then
+                     paired_bog_needs_iteration(c) = .true.
+                  end if
+               end do
+               do c = bounds%begc, bounds%endc
+                  if (.not. paired_bog_column(c)) cycle
+                  if (shared_air_temperature_change(c) >= dtmin .or. &
+                       shared_air_humidity_change(c) >= dqmin) then
+                     paired_bog_needs_iteration(c) = .true.
+                  end if
+               end do
+               do g = bounds%begg, bounds%endg
+                  if (paired_bog_area(g) <= 0._r8) cycle
+                  if (shared_tree_temperature_change(g) >= dtmin .or. &
+                       shared_tree_humidity_change(g) >= dqmin) then
+                     paired_bog_pair_needs_iteration(g) = .true.
+                  end if
+               end do
+               do c = bounds%begc, bounds%endc
+                  if (.not. paired_bog_column(c)) cycle
+                  if (paired_bog_pair_needs_iteration(col_pp%gridcell(c))) &
+                       paired_bog_needs_iteration(c) = .true.
+               end do
+            end if
             fn = 0
             do f = 1, fnold
                p = filterp(f)
-               if (.not. (det(p) < dtmin .and. dele(p) < dlemin) .or. &
-                    (implicit_stress .and. abs(tau_diff(p)) >= dtaumin)) then
+               c = veg_pp%column(p)
+               if ((paired_bog_column(c) .and. paired_bog_needs_iteration(c)) .or. &
+                    (.not. paired_bog_column(c) .and. &
+                    (.not. (det(p) < dtmin .and. dele(p) < dlemin) .or. &
+                    (implicit_stress .and. abs(tau_diff(p)) >= dtaumin)))) then
                   fn = fn + 1
                   filterp(fn) = p
                end if
@@ -1310,7 +1860,11 @@ contains
 
          ! Fluxes from ground to canopy space
 
-         delt    = wtal(p)*t_grnd(c)-wtl0(p)*t_veg(p)-wta0(p)*thm(p)
+         if (paired_bog_column(c)) then
+            delt = t_grnd(c) - local_canopy_temperature(c)
+         else
+            delt = wtal(p)*t_grnd(c)-wtl0(p)*t_veg(p)-wta0(p)*thm(p)
+         end if
          taux(p) = -forc_rho(t)*forc_u(t)/ram1(p)
          tauy(p) = -forc_rho(t)*forc_v(t)/ram1(p)
          if (implicit_stress) then
@@ -1320,24 +1874,53 @@ contains
          eflx_sh_grnd(p) = cpair*forc_rho(t)*wtg(p)*delt
 
          ! compute individual sensible heat fluxes
-         delt_snow = wtal(p)*t_soisno(c,snl(c)+1)-wtl0(p)*t_veg(p)-wta0(p)*thm(p)
+         if (paired_bog_column(c)) then
+            delt_snow = t_soisno(c,snl(c)+1) - local_canopy_temperature(c)
+         else
+            delt_snow = wtal(p)*t_soisno(c,snl(c)+1)-wtl0(p)*t_veg(p)-wta0(p)*thm(p)
+         end if
          eflx_sh_snow(p) = cpair*forc_rho(t)*wtg(p)*delt_snow
 
-         delt_soil  = wtal(p)*t_soisno(c,1)-wtl0(p)*t_veg(p)-wta0(p)*thm(p)
+         if (paired_bog_column(c)) then
+            delt_soil = t_soisno(c,1) - local_canopy_temperature(c)
+         else
+            delt_soil = wtal(p)*t_soisno(c,1)-wtl0(p)*t_veg(p)-wta0(p)*thm(p)
+         end if
          eflx_sh_soil(p) = cpair*forc_rho(t)*wtg(p)*delt_soil
 
-         delt_h2osfc  = wtal(p)*t_h2osfc(c)-wtl0(p)*t_veg(p)-wta0(p)*thm(p)
+         if (paired_bog_column(c)) then
+            delt_h2osfc = t_h2osfc(c) - local_canopy_temperature(c)
+         else
+            delt_h2osfc = wtal(p)*t_h2osfc(c)-wtl0(p)*t_veg(p)-wta0(p)*thm(p)
+         end if
          eflx_sh_h2osfc(p) = cpair*forc_rho(t)*wtg(p)*delt_h2osfc
-         qflx_evap_soi(p) = forc_rho(t)*wtgq(p)*delq(p)
+         if (paired_bog_column(c)) then
+            qflx_evap_soi(p) = forc_rho(t)*wtgq(p)* &
+                 (qg_lower(p)-local_canopy_humidity(c))
+         else
+            qflx_evap_soi(p) = forc_rho(t)*wtgq(p)*delq(p)
+         end if
 
          ! compute individual latent heat fluxes
-         delq_snow = wtalq(p)*qg_snow(c)-wtlq0(p)*qsatl(p)-wtaq0(p)*forc_q(t)
+         if (paired_bog_column(c)) then
+            delq_snow = qg_snow(c) - local_canopy_humidity(c)
+         else
+            delq_snow = wtalq(p)*qg_snow(c)-wtlq0(p)*qsatl(p)-wtaq0(p)*forc_q(t)
+         end if
          qflx_ev_snow(p) = forc_rho(t)*wtgq(p)*delq_snow
 
-         delq_soil = wtalq(p)*qg_soil(c)-wtlq0(p)*qsatl(p)-wtaq0(p)*forc_q(t)
+         if (paired_bog_column(c)) then
+            delq_soil = qg_lower_soil(p) - local_canopy_humidity(c)
+         else
+            delq_soil = wtalq(p)*qg_lower_soil(p)-wtlq0(p)*qsatl(p)-wtaq0(p)*forc_q(t)
+         end if
          qflx_ev_soil(p) = forc_rho(t)*wtgq(p)*delq_soil
 
-         delq_h2osfc = wtalq(p)*qg_h2osfc(c)-wtlq0(p)*qsatl(p)-wtaq0(p)*forc_q(t)
+         if (paired_bog_column(c)) then
+            delq_h2osfc = qg_h2osfc(c) - local_canopy_humidity(c)
+         else
+            delq_h2osfc = wtalq(p)*qg_h2osfc(c)-wtlq0(p)*qsatl(p)-wtaq0(p)*forc_q(t)
+         end if
          qflx_ev_h2osfc(p) = forc_rho(t)*wtgq(p)*delq_h2osfc
 
          ! 2 m height air temperature
@@ -1378,8 +1961,15 @@ contains
          endif
          ! Derivative of soil energy flux with respect to soil temperature
 
-         cgrnds(p) = cgrnds(p) + cpair*forc_rho(t)*wtg(p)*wtal(p)
-         cgrndl(p) = cgrndl(p) + forc_rho(t)*wtgq(p)*wtalq(p)*dqgdT(c)
+         if (paired_bog_column(c)) then
+            cgrnds(p) = cgrnds(p) + cpair*forc_rho(t)*wtg(p) * &
+                 shared_heat_ground_factor(c)
+            cgrndl(p) = cgrndl(p) + forc_rho(t)*wtgq(p) * &
+                 shared_vapor_ground_factor(c)*dqgdT(c)
+         else
+            cgrnds(p) = cgrnds(p) + cpair*forc_rho(t)*wtg(p)*wtal(p)
+            cgrndl(p) = cgrndl(p) + forc_rho(t)*wtgq(p)*wtalq(p)*dqgdT(c)
+         end if
          cgrnd(p)  = cgrnds(p) + cgrndl(p)*htvp(c)
 
          ! Update dew accumulation (kg/m2)
@@ -1410,6 +2000,209 @@ contains
          ! Determine total photosynthesis
          call PhotosynthesisTotal(fn, filterp, &
               atm2lnd_vars, cnstate_vars, canopystate_vars, photosyns_vars)
+
+         if (use_moss_understory) then
+            if (use_shared_bog_tree_moss_shading) then
+               ! Spread tree optical depth over the bog and shrub optical
+               ! depth over each topounit. This approximates a bog-scale tree
+               ! canopy above a topounit-scale shrub canopy for moss only.
+               ! Host and ground radiation retain their local solve.
+               bog_area = 0._r8
+               tree_beam_tau = 0._r8
+               tree_direct_tau = 0._r8
+               tree_diffuse_tau = 0._r8
+               shrub_beam_tau = 0._r8
+               shrub_direct_tau = 0._r8
+               shrub_diffuse_tau = 0._r8
+               if (use_shared_bog_shrub_moss_shading) then
+                  shrub_beam_tau_bog = 0._r8
+                  shrub_direct_tau_bog = 0._r8
+                  shrub_diffuse_tau_bog = 0._r8
+               end if
+               do t = bounds%begt, bounds%endt
+                  if (.not. top_pp%active(t) .or. .not. top_pp%is_bog(t)) cycle
+                  g = top_pp%gridcell(t)
+                  bog_area(g) = bog_area(g) + top_pp%wtgcell(t)
+               end do
+               do f = 1, fn
+                  p = filterp(f)
+                  t = veg_pp%topounit(p)
+                  if (.not. top_pp%is_bog(t) .or. veg_pp%wtgcell(p) <= 0._r8) cycle
+                  g = veg_pp%gridcell(p)
+                  if (veg_vp%woody(veg_pp%itype(p)) == 1._r8 .and. &
+                       index(trim(pftname(veg_pp%itype(p))), '_tree') > 0) then
+                     tree_beam_tau(g) = tree_beam_tau(g) - veg_pp%wtgcell(p) * &
+                          log(max(1.e-12_r8,min(1._r8,surfalb_vars%ftdd_patch(p,1))))
+                     tree_direct_tau(g) = tree_direct_tau(g) - veg_pp%wtgcell(p) * &
+                          log(max(1.e-12_r8,min(1._r8,surfalb_vars%ftdd_patch(p,1) + &
+                          surfalb_vars%ftid_patch(p,1))))
+                     tree_diffuse_tau(g) = tree_diffuse_tau(g) - veg_pp%wtgcell(p) * &
+                          log(max(1.e-12_r8,min(1._r8,surfalb_vars%ftii_patch(p,1))))
+                  else if (index(trim(pftname(veg_pp%itype(p))), '_shrub') > 0 .and. &
+                       top_pp%wtgcell(t) > 0._r8) then
+                     shrub_beam_tau(t) = shrub_beam_tau(t) - &
+                          veg_pp%wtgcell(p) / top_pp%wtgcell(t) * &
+                          log(max(1.e-12_r8,min(1._r8,surfalb_vars%ftdd_patch(p,1))))
+                     shrub_direct_tau(t) = shrub_direct_tau(t) - &
+                          veg_pp%wtgcell(p) / top_pp%wtgcell(t) * &
+                          log(max(1.e-12_r8,min(1._r8,surfalb_vars%ftdd_patch(p,1) + &
+                          surfalb_vars%ftid_patch(p,1))))
+                     shrub_diffuse_tau(t) = shrub_diffuse_tau(t) - &
+                          veg_pp%wtgcell(p) / top_pp%wtgcell(t) * &
+                          log(max(1.e-12_r8,min(1._r8,surfalb_vars%ftii_patch(p,1))))
+                     if (use_shared_bog_shrub_moss_shading) then
+                        shrub_beam_tau_bog(g) = shrub_beam_tau_bog(g) - &
+                             veg_pp%wtgcell(p) * &
+                             log(max(1.e-12_r8,min(1._r8,surfalb_vars%ftdd_patch(p,1))))
+                        shrub_direct_tau_bog(g) = shrub_direct_tau_bog(g) - &
+                             veg_pp%wtgcell(p) * &
+                             log(max(1.e-12_r8,min(1._r8,surfalb_vars%ftdd_patch(p,1) + &
+                             surfalb_vars%ftid_patch(p,1))))
+                        shrub_diffuse_tau_bog(g) = shrub_diffuse_tau_bog(g) - &
+                             veg_pp%wtgcell(p) * &
+                             log(max(1.e-12_r8,min(1._r8,surfalb_vars%ftii_patch(p,1))))
+                     end if
+                  end if
+               end do
+               tree_beam_trans = 1._r8
+               tree_direct_trans = 1._r8
+               tree_diffuse_trans = 1._r8
+               do g = bounds%begg, bounds%endg
+                  if (bog_area(g) <= 0._r8) cycle
+                  tree_beam_trans(g) = exp(-tree_beam_tau(g) / bog_area(g))
+                  tree_direct_trans(g) = exp(-tree_direct_tau(g) / bog_area(g))
+                  tree_diffuse_trans(g) = exp(-tree_diffuse_tau(g) / bog_area(g))
+               end do
+               if (use_shared_bog_shrub_moss_shading) then
+                  do t = bounds%begt, bounds%endt
+                     if (.not. top_pp%active(t) .or. .not. top_pp%is_bog(t)) cycle
+                     g = top_pp%gridcell(t)
+                     if (bog_area(g) <= 0._r8) cycle
+                     shrub_beam_tau(t) = shrub_beam_tau_bog(g) / bog_area(g)
+                     shrub_direct_tau(t) = shrub_direct_tau_bog(g) / bog_area(g)
+                     shrub_diffuse_tau(t) = shrub_diffuse_tau_bog(g) / bog_area(g)
+                  end do
+               end if
+               shrub_beam_trans = exp(-shrub_beam_tau)
+               shrub_direct_trans = exp(-shrub_direct_tau)
+               shrub_diffuse_trans = exp(-shrub_diffuse_tau)
+            end if
+            ! Diagnose a disjoint moss photosynthesis flux after the host
+            ! energy and photosynthesis iteration has converged. The canopy
+            ! filter is restored to its original membership above; patches
+            ! excluded by snow cover intentionally retain zero exposed-moss
+            ! PAR and FPSN. The host canopy's standard FPSN is unchanged.
+            do f = 1, fn
+               p = filterp(f)
+               c = veg_pp%column(p)
+               t = veg_pp%topounit(p)
+               if (.not. veg_pp%is_on_soil_col(p) .or. &
+                    veg_pp%is_moss_bgc_overlay(p) .or. &
+                    top_pp%peat_depth(t) <= 0._r8 .or. &
+                    nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) cycle
+               moss_par_local = max(0._r8,top_af%solad(t,1)) * &
+                    max(0._r8,surfalb_vars%ftdd_patch(p,1) + &
+                    surfalb_vars%ftid_patch(p,1)) + &
+                    max(0._r8,top_af%solai(t,1)) * &
+                    max(0._r8,surfalb_vars%ftii_patch(p,1))
+               photosyns_vars%moss_understory_par_local_patch(p) = moss_par_local
+               moss_par_direct = max(0._r8,top_af%solad(t,1) * surfalb_vars%ftdd_patch(p,1))
+               moss_par_diffuse = max(0._r8,top_af%solad(t,1) * surfalb_vars%ftid_patch(p,1) + &
+                    top_af%solai(t,1) * surfalb_vars%ftii_patch(p,1))
+               moss_par_gap = moss_par_local
+               moss_par_shade = moss_par_local
+               if (use_paired_bog_multicanopy .and. paired_bog_column(c)) then
+                  ! The paired-bog radiation operator has already propagated
+                  ! direct and diffuse shortwave through the shared tree layer
+                  ! and the topounit-local vascular understory. Use that same
+                  ! lower-boundary radiation for moss FPSN that is used by the
+                  ! moss/ground surface-energy solve.
+                  moss_par_direct = max(0._r8, &
+                       solarabs_vars%mc_lower_par_direct_patch(p))
+                  moss_par_diffuse = max(0._r8, &
+                       solarabs_vars%mc_lower_par_diffuse_patch(p))
+                  moss_par_gap = moss_par_direct + moss_par_diffuse
+                  moss_par_shade = moss_par_gap
+               else if (use_shared_bog_tree_moss_shading .and. top_pp%is_bog(t)) then
+                  g = veg_pp%gridcell(p)
+                  tree_scattered = max(0._r8,tree_direct_trans(g)-tree_beam_trans(g))
+                  shrub_scattered = max(0._r8,shrub_direct_trans(t)-shrub_beam_trans(t))
+                  moss_shade_direct = max(0._r8,top_af%solad(t,1) * &
+                       tree_beam_trans(g) * shrub_beam_trans(t))
+                  moss_shade_diffuse = max(0._r8,top_af%solad(t,1) * &
+                       (tree_beam_trans(g) * shrub_scattered + &
+                       tree_scattered * shrub_diffuse_trans(t)) + &
+                       top_af%solai(t,1) * tree_diffuse_trans(g) * shrub_diffuse_trans(t))
+                  moss_par_shade = moss_shade_direct + moss_shade_diffuse
+                  moss_gap_direct = max(0._r8,top_af%solad(t,1) * shrub_beam_trans(t))
+                  moss_gap_diffuse = max(0._r8,top_af%solad(t,1) * shrub_scattered + &
+                       top_af%solai(t,1) * shrub_diffuse_trans(t))
+                  moss_par_gap = moss_gap_direct + moss_gap_diffuse
+                  moss_par_direct = (1._r8-bog_tree_gap_fraction) * &
+                       moss_shade_direct + &
+                       bog_tree_gap_fraction * moss_gap_direct
+                  moss_par_diffuse = (1._r8-bog_tree_gap_fraction) * &
+                       moss_shade_diffuse + &
+                       bog_tree_gap_fraction * moss_gap_diffuse
+               end if
+               moss_par = moss_par_local
+               if ((use_paired_bog_multicanopy .and. paired_bog_column(c)) .or. &
+                    (use_shared_bog_tree_moss_shading .and. top_pp%is_bog(t))) &
+                    moss_par = moss_par_direct + moss_par_diffuse
+               photosyns_vars%moss_understory_par_patch(p) = moss_par
+               photosyns_vars%moss_understory_par_top_patch(p) = &
+                    max(0._r8,top_af%solad(t,1)) + &
+                    max(0._r8,top_af%solai(t,1))
+               photosyns_vars%moss_understory_par_direct_patch(p) = moss_par_direct
+               photosyns_vars%moss_understory_par_diffuse_patch(p) = moss_par_diffuse
+               if (canopystate_vars%moss_understory_lai_patch(p) <= 0._r8) cycle
+               moss_soil_water_total = max(0._r8,h2osoi_liq(c,1)) + &
+                    max(0._r8,h2osoi_ice(c,1))
+               moss_liquid_fraction = 1._r8
+               if (moss_soil_water_total > 1.e-12_r8) then
+                  moss_liquid_fraction = max(0._r8,h2osoi_liq(c,1)) / &
+                       moss_soil_water_total
+               end if
+               if (use_cn) then
+                  moss_mass = moss_overlay_dry_mass_kg(c, moss_leaf_n_g)
+                  moss_leaf_n_per_lai = moss_leaf_n_g / &
+                       max(canopystate_vars%moss_understory_lai_patch(p),1.e-12_r8)
+               else
+                  moss_leaf_n_per_lai = 1._r8 / &
+                       (veg_vp%slatop(18)*veg_vp%leafcn(18))
+               end if
+               if (.not. (use_paired_bog_multicanopy .and. paired_bog_column(c)) .and. &
+                    use_shared_bog_tree_moss_shading .and. top_pp%is_bog(t) .and. &
+                    bog_tree_gap_fraction > 0._r8) then
+                  moss_fpsn_shade = MossUnderstoryFPSN(18, &
+                       canopystate_vars%moss_understory_lai_patch(p),moss_par_shade, &
+                       t_soisno(c,1),veg_es%t_a10(p),h2o_moss_wc(p), &
+                       moss_liquid_fraction,eah(p),forc_pbot(t), &
+                       co2(p),o2(p),rb(p),dayl_factor(p),thm(p), &
+                       moss_leaf_n_per_lai, &
+                       photosyns_vars%moss_understory_leaf_mr_patch(p))
+                  moss_fpsn_gap = MossUnderstoryFPSN(18, &
+                       canopystate_vars%moss_understory_lai_patch(p),moss_par_gap, &
+                       t_soisno(c,1),veg_es%t_a10(p),h2o_moss_wc(p), &
+                       moss_liquid_fraction,eah(p),forc_pbot(t), &
+                       co2(p),o2(p),rb(p),dayl_factor(p),thm(p), &
+                       moss_leaf_n_per_lai, &
+                       photosyns_vars%moss_understory_leaf_mr_patch(p))
+                  photosyns_vars%moss_understory_fpsn_patch(p) = moss_exposed(p) * &
+                       ((1._r8-bog_tree_gap_fraction)*moss_fpsn_shade + &
+                       bog_tree_gap_fraction*moss_fpsn_gap)
+               else
+                  photosyns_vars%moss_understory_fpsn_patch(p) = &
+                       moss_exposed(p) * MossUnderstoryFPSN(18, &
+                       canopystate_vars%moss_understory_lai_patch(p),moss_par, &
+                       t_soisno(c,1),veg_es%t_a10(p),h2o_moss_wc(p), &
+                       moss_liquid_fraction,eah(p),forc_pbot(t), &
+                       co2(p),o2(p),rb(p),dayl_factor(p),thm(p), &
+                       moss_leaf_n_per_lai, &
+                       photosyns_vars%moss_understory_leaf_mr_patch(p))
+               end if
+            end do
+         end if
 
          ! Filter out patches which have small energy balance errors; report others
 

@@ -16,7 +16,7 @@ module initVerticalMod
   use elm_varpar     , only : toplev_equalspace, nlev_equalspace
   use elm_varpar     , only : nlevsoi, nlevsoifl, nlevurb, nlevslp
   use elm_varpar     , only : nlevdecomp, scalez, zecoeff
-  use elm_varctl     , only : fsurdat, iulog, use_var_soil_thick
+  use elm_varctl     , only : fsurdat, iulog, use_var_soil_thick, use_humhol
   use elm_varctl     , only : use_vancouver, use_mexicocity, use_vertsoilc, use_extralakelayers, use_extrasnowlayers
   use elm_varctl     , only : use_erosion, use_polygonal_tundra
   use elm_varcon     , only : zlak, dzlak, zsoi, dzsoi, zisoi, dzsoi_decomp, spval, grlnd
@@ -30,6 +30,7 @@ module initVerticalMod
   use ncdio_pio       , only : file_desc_t, ncd_io, ncd_pio_openfile, ncd_pio_closefile , ncd_inqdlen
   use topounit_varcon  , only : max_topounits
   use GridcellType     , only : grc_pp
+  use TopounitType     , only : top_pp
   !
   ! !PUBLIC TYPES:
   implicit none
@@ -767,6 +768,11 @@ contains
          slopemax = 0.4_r8
          slope0 = slopemax**(-1._r8/slopebeta)
          col_pp%micro_sigma(c) = (col_pp%topo_slope(c) + slope0)**(-slopebeta)
+         ! Fen and bog topounits already resolve their relative elevations.
+         ! Treat each peatland topounit as a flat surface for pond storage;
+         ! keep the default microtopography curve on non-peat columns.
+         if (use_humhol .and. top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) &
+              col_pp%micro_sigma(c) = 0._r8
       end do
 
     call ncd_pio_closefile(ncid)
