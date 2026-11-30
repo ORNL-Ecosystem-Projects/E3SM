@@ -7,6 +7,7 @@ module MicrobeGasTransportMod
 
   use shr_kind_mod, only : r8 => shr_kind_r8
   use MicrobeMethaneParamsMod, only : MicrobeMethaneParamsType
+  use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
 
   implicit none
   private
@@ -179,6 +180,7 @@ contains
     real(r8) :: cprime(size(concentration)), dprime(size(concentration))
     real(r8) :: mobile_concentration(size(concentration))
     real(r8) :: denominator, resistance
+    logical :: mobile_layer(size(concentration))
     integer :: j, number_of_layers
 
     number_of_layers = size(concentration)
@@ -188,11 +190,24 @@ contains
     surface_flux = 0._r8
     if (number_of_layers == 0 .or. dt <= 0._r8) return
 
-    capacity = max(transport_capacity, tiny(1._r8))
+    ! A fully frozen phase has no mobile storage capacity. Treat that control
+    ! volume as transport-inactive and retain its bulk inventory. Replacing a
+    ! physical zero by machine tiny makes bulk_inventory / capacity overflow
+    ! during freeze-up, most visibly for saturated O2.
+    mobile_layer = transport_capacity > tiny(1._r8) .and. &
+         ieee_is_finite(transport_capacity) .and. &
+         layer_thickness > 0._r8
+    capacity = 0._r8
+    where (mobile_layer) capacity = transport_capacity
     conductance = 0._r8
-    conductance(0) = max(0._r8, surface_conductance)
+    if (mobile_layer(1) .and. ieee_is_finite(surface_conductance)) then
+       conductance(0) = max(0._r8, surface_conductance)
+    end if
     do j = 1, number_of_layers - 1
-       if (effective_diffusivity(j) > 0._r8 .and. &
+       if (mobile_layer(j) .and. mobile_layer(j+1) .and. &
+            ieee_is_finite(effective_diffusivity(j)) .and. &
+            ieee_is_finite(effective_diffusivity(j+1)) .and. &
+            effective_diffusivity(j) > 0._r8 .and. &
             effective_diffusivity(j+1) > 0._r8 .and. &
             layer_thickness(j) > 0._r8 .and. layer_thickness(j+1) > 0._r8) then
           resistance = 0.5_r8 * layer_thickness(j) / effective_diffusivity(j) + &
@@ -203,14 +218,17 @@ contains
     conductance(number_of_layers) = 0._r8
 
     lower = 0._r8
-    diagonal = capacity
+    ! Inactive rows are isolated unit equations for a dummy mobile
+    ! concentration. Their physical bulk inventories remain unchanged below.
+    diagonal = 1._r8
     upper = 0._r8
-    rhs = concentration
+    rhs = 0._r8
     do j = 1, number_of_layers
-       if (layer_thickness(j) > 0._r8) then
+       if (mobile_layer(j)) then
           lower(j) = -dt * conductance(j-1) / layer_thickness(j)
           upper(j) = -dt * conductance(j) / layer_thickness(j)
           diagonal(j) = capacity(j) - lower(j) - upper(j)
+          rhs(j) = concentration(j)
        end if
     end do
     rhs(1) = rhs(1) - lower(1) * max(0._r8, atmospheric_mobile_concentration)
@@ -230,7 +248,6 @@ contains
        mobile_concentration(j) = dprime(j) - cprime(j) * mobile_concentration(j+1)
     end do
 
-    updated_concentration = capacity * mobile_concentration
     interface_flux(0) = conductance(0) * &
          (max(0._r8, atmospheric_mobile_concentration) - mobile_concentration(1))
     do j = 1, number_of_layers - 1
@@ -239,7 +256,7 @@ contains
     end do
     interface_flux(number_of_layers) = 0._r8
     do j = 1, number_of_layers
-       if (layer_thickness(j) > 0._r8) then
+       if (mobile_layer(j)) then
           tendency(j) = (interface_flux(j-1) - interface_flux(j)) / &
                layer_thickness(j)
           ! Use the conservative flux divergence as the authoritative update;

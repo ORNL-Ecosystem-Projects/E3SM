@@ -1615,7 +1615,7 @@ contains
                    this%dom_litter1_production_col(c,j) = &
                         this%dom_litter1_production_col(c,j) + &
                         col_cf%decomp_cascade_ctransfer_vr(c,j,transition)
-                case ('L2DOM', 'L3DOM')
+                case ('L2DOM', 'L3DOM', 'MLDOM')
                    this%dom_other_litter_production_col(c,j) = &
                         this%dom_other_litter_production_col(c,j) + &
                         col_cf%decomp_cascade_ctransfer_vr(c,j,transition)
@@ -3599,7 +3599,10 @@ contains
       transport_diffusivity = (1._r8 - wet_fraction) * dry_diffusivity + &
            wet_fraction * wet_diffusivity
 
-      capacity = max(capacity, tiny(1._r8))
+      ! Preserve the physical zero for a fully frozen mobile phase. The
+      ! transport kernel treats zero-capacity layers as closed control volumes
+      ! and retains their bulk inventory until a mobile phase reappears.
+      capacity = max(capacity, 0._r8)
       transport_diffusivity = max(0._r8, transport_diffusivity)
     end subroutine gasTransportProperties
 

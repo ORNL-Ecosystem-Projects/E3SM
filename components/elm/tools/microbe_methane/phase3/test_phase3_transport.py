@@ -607,6 +607,42 @@ class Phase3TransportTest(unittest.TestCase):
             transport_residual(tendency, [0.1], surface_flux), 0.0, places=18
         )
 
+    def test_frozen_zero_capacity_layer_retains_bulk_inventory(self) -> None:
+        updated, interfaces, tendency, surface_flux = implicit_vertical_diffusion(
+            concentration=[0.21, 0.02],
+            layer_thickness=[0.1, 0.2],
+            effective_diffusivity=[0.0, 1.0e-9],
+            transport_capacity=[0.0, 0.02],
+            atmospheric_mobile_concentration=0.1,
+            surface_conductance=1.0e-5,
+            dt=1800.0,
+        )
+        self.assertEqual(updated, [0.21, 0.02])
+        self.assertEqual(interfaces, [0.0, 0.0, 0.0])
+        self.assertEqual(tendency, [0.0, 0.0])
+        self.assertEqual(surface_flux, 0.0)
+
+    def test_zero_capacity_gap_splits_mobile_diffusion_segments(self) -> None:
+        dt = 1800.0
+        updated, interfaces, tendency, surface_flux = implicit_vertical_diffusion(
+            concentration=[0.02, 0.7, 0.0],
+            layer_thickness=[0.1, 0.1, 0.2],
+            effective_diffusivity=[1.0e-6, 0.0, 1.0e-9],
+            transport_capacity=[0.2, 0.0, 0.02],
+            atmospheric_mobile_concentration=0.0,
+            surface_conductance=1.0e-5,
+            dt=dt,
+        )
+        self.assertEqual(updated[1], 0.7)
+        self.assertEqual(interfaces[1:], [0.0, 0.0, 0.0])
+        self.assertEqual(tendency[1:], [0.0, 0.0])
+        self.assertGreaterEqual(updated[0], 0.0)
+        self.assertAlmostEqual(
+            transport_residual(tendency, [0.1, 0.1, 0.2], surface_flux),
+            0.0,
+            places=18,
+        )
+
     def test_aerenchyma_sign_units_and_inventory_limit(self) -> None:
         dt = 2.0
         layer_flux, tendency, surface_flux = aerenchyma_transport(

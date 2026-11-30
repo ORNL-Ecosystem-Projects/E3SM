@@ -156,12 +156,24 @@ def implicit_vertical_diffusion(
         return updated_concentration, interface_flux, tendency, 0.0
 
     tiny = 2.2250738585072014e-308
-    capacity = [max(value, tiny) for value in transport_capacity]
+    mobile_layer = [
+        value > tiny and math.isfinite(value) and thickness > 0.0
+        for value, thickness in zip(transport_capacity, layer_thickness)
+    ]
+    capacity = [
+        value if active else 0.0
+        for value, active in zip(transport_capacity, mobile_layer)
+    ]
     conductance = [0.0] * (number_of_layers + 1)
-    conductance[0] = max(0.0, surface_conductance)
+    if mobile_layer[0] and math.isfinite(surface_conductance):
+        conductance[0] = max(0.0, surface_conductance)
     for layer in range(number_of_layers - 1):
         if (
-            effective_diffusivity[layer] > 0.0
+            mobile_layer[layer]
+            and mobile_layer[layer + 1]
+            and math.isfinite(effective_diffusivity[layer])
+            and math.isfinite(effective_diffusivity[layer + 1])
+            and effective_diffusivity[layer] > 0.0
             and effective_diffusivity[layer + 1] > 0.0
             and layer_thickness[layer] > 0.0
             and layer_thickness[layer + 1] > 0.0
@@ -175,14 +187,15 @@ def implicit_vertical_diffusion(
             conductance[layer + 1] = 1.0 / resistance
 
     lower = [0.0] * number_of_layers
-    diagonal = list(capacity)
+    diagonal = [1.0] * number_of_layers
     upper = [0.0] * number_of_layers
-    rhs = list(concentration)
+    rhs = [0.0] * number_of_layers
     for layer in range(number_of_layers):
-        if layer_thickness[layer] > 0.0:
+        if mobile_layer[layer]:
             lower[layer] = -dt * conductance[layer] / layer_thickness[layer]
             upper[layer] = -dt * conductance[layer + 1] / layer_thickness[layer]
             diagonal[layer] = capacity[layer] - lower[layer] - upper[layer]
+            rhs[layer] = concentration[layer]
     rhs[0] -= lower[0] * max(0.0, atmospheric_mobile_concentration)
     lower[0] = 0.0
     upper[-1] = 0.0
@@ -216,7 +229,7 @@ def implicit_vertical_diffusion(
             mobile_concentration[layer] - mobile_concentration[layer + 1]
         )
     for layer in range(number_of_layers):
-        if layer_thickness[layer] > 0.0:
+        if mobile_layer[layer]:
             tendency[layer] = (
                 interface_flux[layer] - interface_flux[layer + 1]
             ) / layer_thickness[layer]
