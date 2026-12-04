@@ -470,6 +470,7 @@ contains
     integer :: fc             ! lake filter indices
     logical :: err_found      ! error flag
     real(r8):: dt             ! radiation time step (seconds)
+    real(r8):: n_soil_uptake_rate, n_plant_pool_rate
 
     integer:: kyr                     ! current year
     integer:: kmo                     ! month of year  (1, ..., 12)
@@ -503,6 +504,8 @@ contains
          col_fire_nloss            =>    col_nf%fire_nloss                , & ! Input:  [real(r8) (:)]  total column-level fire N loss (gN/m2/s)
          som_n_leached             =>    col_nf%som_n_leached             , & ! Input:  [real(r8) (:)]  total SOM N loss from vertical transport
          som_n_yield               =>    col_nf%somn_yield                , & ! Input:  [real(r8) (:)]  total SOM N loss by erosion
+         smin_nh4_to_plant_vr      =>    col_nf%smin_nh4_to_plant_vr       , & ! N removed from NH4 by plants (gN/m3/s)
+         smin_no3_to_plant_vr      =>    col_nf%smin_no3_to_plant_vr       , & ! N removed from NO3 by plants (gN/m3/s)
          supplement_to_plantn      =>    veg_nf%supplement_to_plantn      , &
          ! pflotran:
          col_decompn_delta         =>    col_nf%externaln_to_decomp_delta , & ! Input: [real(r8) (:) ] (gN/m2/s) summarized net change of whole column N i/o to decomposing pool bwtn time-step
@@ -657,6 +660,31 @@ contains
          write(iulog,*)'nfix                  = ',nfix_to_sminn(c)*dt
          write(iulog,*)'nsup                  = ',supplement_to_sminn(c)*dt
          write(iulog,*)'n_to_plant            = ',sminn_to_plant(c)*dt
+         ! Diagnostic-only reconciliation of mineral N removed from soil with
+         ! mineral N deployed to plant pools after allocation. This catches
+         ! losses when the final CNP allocation changes patch uptake after the
+         ! layer-resolved soil uptake flux has already been set.
+         n_soil_uptake_rate = 0._r8
+         do j = 1, nlevdecomp
+            n_soil_uptake_rate = n_soil_uptake_rate + &
+                 (smin_nh4_to_plant_vr(c,j) + smin_no3_to_plant_vr(c,j)) * dzsoi_decomp(j)
+         end do
+         n_plant_pool_rate = 0._r8
+         do p = col_pp%pfti(c), col_pp%pftf(c)
+            if (veg_pp%bgc_active(p) .and. veg_pp%itype(p) /= noveg) then
+               n_plant_pool_rate = n_plant_pool_rate + &
+                    veg_nf%sminn_to_npool(p) * veg_pp%bgc_wtcol(p)
+            end if
+         end do
+         write(iulog,*)'N soil uptake removed = ',n_soil_uptake_rate*dt
+         write(iulog,*)'N uptake to plant pool = ',n_plant_pool_rate*dt
+         write(iulog,*)'N uptake mismatch      = ',(n_soil_uptake_rate-n_plant_pool_rate)*dt
+         do p = col_pp%pfti(c), col_pp%pftf(c)
+            if (veg_pp%bgc_active(p) .and. veg_pp%itype(p) /= noveg) then
+               write(iulog,*)'N uptake patch p/type/wt/actual/deployed = ',p,veg_pp%itype(p), &
+                    veg_pp%bgc_wtcol(p),veg_nf%sminn_to_plant(p)*dt,veg_nf%sminn_to_npool(p)*dt
+            end if
+         end do
          write(iulog,*)'plant_to_litter       = ',plant_to_litter_nflux(c)*dt
          if(crop_prog) then
             write(iulog,*)'fertn                 = ',fert_to_sminn(c)*dt
@@ -725,12 +753,14 @@ contains
          primp_to_labilep          => col_pf%primp_to_labilep          , &
          secondp_to_occlp          => col_pf%secondp_to_occlp          , &
          fert_p_to_sminp           => col_pf%fert_p_to_sminp           , &
+         pdep_to_sminp              => col_pf%pdep_to_sminp              , &
          som_p_yield               => col_pf%somp_yield                , & ! Input:  [real(r8) (:)]  SOM P pool loss by erosion (gP/m^2/s)
          labilep_yield             => col_pf%labilep_yield             , & ! Input:  [real(r8) (:)]  soil labile mineral P loss by erosion (gP/m^s/s)
          secondp_yield             => col_pf%secondp_yield             , & ! Input:  [real(r8) (:)]  soil secondary mineral P loss by erosion (gP/m^s/s)
          occlp_yield               => col_pf%occlp_yield               , & ! Input:  [real(r8) (:)]  soil occluded mineral P loss by erosion (gP/m^s/s)
          primp_yield               => col_pf%primp_yield               , & ! Input:  [real(r8) (:)]  soil primary mineral P loss by erosion (gP/m^s/s)
          supplement_to_plantp      => veg_pf%supplement_to_plantp          , &
+         pdep_to_ppool              => veg_pf%pdep_to_ppool                  , &
          plant_to_litter_pflux     => col_pf%plant_to_litter_pflux     , & ! Input                   flux of P from FATES litter into ELM
                                                                            !                         litter (gP/m2/s)
          col_prod1p_loss           => col_pf%prod1p_loss               , & ! Input:  [real(r8) (:) ]  crop leafc harvested (gP/m2/s)
@@ -812,7 +842,7 @@ contains
 
 
          ! calculate total column-level inputs
-         col_pinputs(c) = primp_to_labilep(c) + supplement_to_sminp(c)
+         col_pinputs(c) = primp_to_labilep(c) + supplement_to_sminp(c) + pdep_to_sminp(c)
 
          if (crop_prog) col_pinputs(c) = col_pinputs(c) + &
               fert_p_to_sminp(c) 
@@ -829,7 +859,8 @@ contains
          else
             do p = col_pp%pfti(c), col_pp%pftf(c)
                if (veg_pp%bgc_active(p) .and. (veg_pp%itype(p) .ne. noveg)) then
-                  col_pinputs(c) = col_pinputs(c) + supplement_to_plantp(p) * veg_pp%bgc_wtcol(p)
+                  col_pinputs(c) = col_pinputs(c) + &
+                       (supplement_to_plantp(p) + pdep_to_ppool(p)) * veg_pp%bgc_wtcol(p)
                end if
             end do
 

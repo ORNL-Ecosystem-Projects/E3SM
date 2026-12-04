@@ -53,6 +53,7 @@ module NitrogenDynamicsMod
      real(r8) :: sf_no3  ! soluble fraction of NO3 (unitless)
      real(r8) :: moss_nfix_npp_fraction ! fraction of new moss biomass N supplied by fixation
      real(r8) :: moss_ndep_full_cover_capture_fraction ! deposition intercepted by a continuous moss carpet
+     real(r8) :: moss_pdep_soluble_fraction ! fraction of intercepted P deposition transferred directly to moss P pool
   end type CNNDynamicsParamsType
 
   type(CNNDynamicsParamsType), public ::  CNNDynamicsParamsInst
@@ -130,6 +131,15 @@ contains
             errMsg(__FILE__, __LINE__))
     end if
     CNNDynamicsParamsInst%moss_ndep_full_cover_capture_fraction = tempr
+
+    call ncd_io(varname='moss_pdep_soluble_fraction',data=tempr, &
+         flag='read', ncid=ncid, readvar=readv)
+    if (.not. readv) tempr = 0.75_r8
+    if (tempr < 0._r8 .or. tempr > 1._r8) then
+       call endrun(msg='moss_pdep_soluble_fraction must be between zero and one'// &
+            errMsg(__FILE__, __LINE__))
+    end if
+    CNNDynamicsParamsInst%moss_pdep_soluble_fraction = tempr
 
   end subroutine readNitrogenDynamicsParams
 

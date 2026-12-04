@@ -1048,7 +1048,9 @@ contains
             p_allometry(p) = 1._r8/cpl + f1/cpfr
          end if
          plant_ndemand(p) = availc(p)*(n_allometry(p)/c_allometry(p))
-         plant_pdemand(p) = availc(p)*(p_allometry(p)/c_allometry(p))
+         ! A negative carbon allocation supply cannot create a negative
+         ! potential P demand or a negative P uptake flux.
+         plant_pdemand(p) = max(0._r8, availc(p)*(p_allometry(p)/c_allometry(p)))
 
          ! retranslocated N deployment depends on seasonal cycle of potential GPP
          ! (requires one year run to accumulate demand)
@@ -1173,7 +1175,9 @@ contains
    real(r8), parameter :: cp_stoich_var=0.4    ! variability of CP ratio
    real(r8) :: sum1,sum2,sum_immob_no3,sum_immob_nh4,sum_immob_p,sum_pot_immob_p
    real(r8) :: peatland_profile_sum, peatland_weight, uptake_fraction
+   real(r8) :: peatland_p_profile_sum, peatland_p_weight
    real(r8) :: capillary_profile_sum, capillary_weight, capillary_fraction
+   real(r8) :: capillary_p_profile_sum, capillary_p_weight, capillary_p_fraction
    real(r8) :: hydraulic_path_time, hydraulic_conductivity
    real(r8) :: liquid_saturation, ice_volume_fraction, ice_pore_fraction
    real(r8) :: water_table_connectivity
@@ -1236,6 +1240,7 @@ contains
         plant_ndemand_vr_patch       => veg_nf%plant_ndemand_vr              , &
         plant_ndemand                => veg_nf%plant_ndemand                 , &
         plant_pdemand_vr_patch       => veg_pf%plant_pdemand_vr            , &
+        plant_pdemand                => veg_pf%plant_pdemand                 , &
         pnup_pfrootc                 => veg_ns%pnup_pfrootc                 , &
         isoilorder                   => cnstate_vars%isoilorder                               , &
         sminp_to_plant_patch         => veg_pf%sminp_to_plant              , &
@@ -1417,9 +1422,11 @@ contains
                ! water table. Only nonvascular PFTs may receive the optional
                ! capillary-connected extension below their shallow ROOTFR profile.
                !$acc parallel loop independent gang private(p,c,j,k,peatland_profile_sum, &
+               !$acc& peatland_p_profile_sum,peatland_p_weight, &
                !$acc& peatland_weight,use_vascular_root_profile, &
                !$acc& use_moss_capillary_profile,root_bottom_layer,water_table_layer, &
                !$acc& capillary_profile_sum,capillary_weight,capillary_fraction, &
+               !$acc& capillary_p_profile_sum,capillary_p_weight,capillary_p_fraction, &
                !$acc& hydraulic_path_time,hydraulic_conductivity,liquid_saturation, &
                !$acc& ice_volume_fraction,ice_pore_fraction,water_table_connectivity, &
                !$acc& layer_top_depth,layer_bottom_depth,unsaturated_layer_fraction) default(present)
@@ -1429,6 +1436,9 @@ contains
                   peatland_profile_sum = 0._r8
                   capillary_profile_sum = 0._r8
                   capillary_fraction = 0._r8
+                  peatland_p_profile_sum = 0._r8
+                  capillary_p_profile_sum = 0._r8
+                  capillary_p_fraction = 0._r8
                   water_table_connectivity = 0._r8
                   use_vascular_root_profile = top_pp%peat_depth(col_pp%topounit(c)) > 0._r8 .and. &
                        veg_pp%bgc_active(p) .and. ivt(p) /= noveg .and. veg_vp%nonvascular(ivt(p)) < 0.5_r8
@@ -1450,6 +1460,7 @@ contains
                         !$acc loop seq
                         do j = 1, nlevdecomp
                            plant_ndemand_vr_patch(p,j) = 0._r8
+                           if (use_moss_capillary_nutrients) plant_pdemand_vr_patch(p,j) = 0._r8
                            if (rootfr(p,j) > 100._r8 * epsilon(1._r8)) root_bottom_layer = j
                            if (water_table_layer == 0 .and. zwt(c) <= col_pp%zi(c,j)) then
                               water_table_layer = j
@@ -1487,11 +1498,29 @@ contains
                               plant_ndemand_vr_patch(p,j) = capillary_weight
                               capillary_profile_sum = capillary_profile_sum + &
                                    capillary_weight * dzsoi_decomp(j)
+
+                              ! Use the same hydraulic path/connectivity for P, but weight
+                              ! the capillary-access profile by available solution P rather
+                              ! than mineral N. This keeps P access responsive to its own
+                              ! depth profile and does not require N to be present.
+                              capillary_p_weight = 0._r8
+                              if (use_moss_capillary_nutrients .and. j > root_bottom_layer) then
+                                 capillary_p_weight = exp(-min(50._r8, hydraulic_path_time / &
+                                      (moss_capillary_connectivity_timescale_days * secspday))) * &
+                                      max(solutionp_vr(c,j), 0._r8)
+                              end if
+                              plant_pdemand_vr_patch(p,j) = capillary_p_weight
+                              capillary_p_profile_sum = capillary_p_profile_sum + &
+                                   capillary_p_weight * dzsoi_decomp(j)
                            end do
                            water_table_connectivity = exp(-min(50._r8, hydraulic_path_time / &
                                 (moss_capillary_connectivity_timescale_days * secspday)))
                            if (capillary_profile_sum > tiny(1._r8)) then
                               capillary_fraction = moss_capillary_max_demand_fraction * &
+                                   water_table_connectivity
+                           end if
+                           if (capillary_p_profile_sum > tiny(1._r8)) then
+                              capillary_p_fraction = moss_capillary_max_demand_fraction * &
                                    water_table_connectivity
                            end if
                         end if
@@ -1539,6 +1568,23 @@ contains
                            ! they do not follow deep mineral-N redistribution.
                            peatland_weight = max(froot_prof(p,j), 0._r8)
                         end if
+
+                        if (use_peatland_roots) then
+                           ! P uses the same peatland PFT root-profile baseline as N.
+                           ! Only nonvascular PFTs receive the optional capillary
+                           ! extension, weighted by solution-P availability.
+                           peatland_p_weight = peatland_weight
+                           if (use_moss_capillary_profile .and. capillary_p_fraction > 0._r8) then
+                              capillary_p_weight = plant_pdemand_vr_patch(p,j)
+                              peatland_p_weight = (1._r8 - capillary_p_fraction) * &
+                                   peatland_weight + capillary_p_fraction * &
+                                   capillary_p_weight / capillary_p_profile_sum
+                           end if
+                           plant_pdemand_vr_patch(p,j) = peatland_p_weight
+                           peatland_p_profile_sum = peatland_p_profile_sum + &
+                                peatland_p_weight * dzsoi_decomp(j)
+                        end if
+
                         plant_ndemand_vr_patch(p,j) = peatland_weight
                         peatland_profile_sum = peatland_profile_sum + peatland_weight * dzsoi_decomp(j)
                      end do
@@ -1554,6 +1600,23 @@ contains
                         do j = 1, nlevdecomp
                            plant_ndemand_vr_patch(p,j) = 0._r8
                         end do
+                     end if
+
+                     if (use_peatland_roots) then
+                        if (peatland_p_profile_sum > tiny(1._r8)) then
+                           !$acc loop vector
+                           do j = 1, nlevdecomp
+                              plant_pdemand_vr_patch(p,j) = plant_pdemand(p) * &
+                                   plant_pdemand_vr_patch(p,j) / peatland_p_profile_sum
+                           end do
+                        else
+                           ! If a PFT has no usable root support, retain the
+                           ! standard solution-P availability profile as fallback.
+                           !$acc loop vector
+                           do j = 1, nlevdecomp
+                              plant_pdemand_vr_patch(p,j) = plant_pdemand(p) * puptake_prof(fc,j)
+                           end do
+                        end if
                      end if
                   end if
                end do
@@ -1573,6 +1636,26 @@ contains
                      end if
                   end do
                end do
+
+               if (use_peatland_roots) then
+                  ! Rebuild the column P demand profile from patch profiles so
+                  ! peatland P uptake follows each PFT's root-access profile.
+                  !$acc parallel loop independent gang collapse(2) private(c,p) default(present)
+                  do j = 1, nlevdecomp
+                     do fc = 1, num_soilc
+                        c = filter_soilc(fc)
+                        if (top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) then
+                           col_plant_pdemand_vr(c,j) = 0._r8
+                           do p = col_pp%pfti(c), col_pp%pftf(c)
+                              if (veg_pp%bgc_active(p) .and. ivt(p) /= noveg) then
+                                 col_plant_pdemand_vr(c,j) = col_plant_pdemand_vr(c,j) + &
+                                      plant_pdemand_vr_patch(p,j) * veg_pp%bgc_wtcol(p)
+                              end if
+                           end do
+                        end if
+                     end do
+                  end do
+               end if
             end if
          else
 
@@ -2190,6 +2273,7 @@ contains
               sminn_to_plant_patch(p) = smin_nh4_to_plant_patch(p) + smin_no3_to_plant_patch(p)
            end do
         end if
+
      end if
 
      ! sum up N fluxes to immobilization
@@ -2241,11 +2325,10 @@ contains
         ! calculate the fraction of potential growth that can be
         ! acheived with the P available to plants
         if (plant_pdemand_col(c) > 0.0_r8) then
-           fpg_p(c) = sminp_to_plant(c) / plant_pdemand_col(c)
+           fpg_p(c) = min(1._r8, max(0._r8, sminp_to_plant(c) / plant_pdemand_col(c)))
         else
            fpg_p(c) = 1.0_r8
         end if
-
         ! calculate the fraction of immobilization realized (for diagnostic purposes)
         if (potential_immob_p(c) > 0.0_r8) then
            fpi_p(c) = actual_immob_p(c) / potential_immob_p(c)
@@ -2475,7 +2558,7 @@ contains
     ! competing patches on the basis of relative demand, and allocate C/N/P to new growth and storage
 
     ! !USES:
-    use elm_varctl       , only: iulog
+     use elm_varctl       , only: iulog, use_peatland_roots
     use pftvarcon        , only: noveg
     use pftvarcon        , only:  iscft, grperc, grpnow
     use elm_varpar       , only:  nlevdecomp
@@ -2558,7 +2641,7 @@ contains
             else
                n_uptake_sum = n_uptake_sum + plant_ndemand(p) * fpg(c)*veg_pp%bgc_wtcol(p)
             end if
-            p_uptake_sum= p_uptake_sum + plant_pdemand(p) * fpg_p(c)*veg_pp%bgc_wtcol(p)
+            p_uptake_sum = p_uptake_sum + plant_pdemand(p) * fpg_p(c)*veg_pp%bgc_wtcol(p)
          end if
 
          end do
@@ -3386,13 +3469,13 @@ contains
             ! uptake, and both can proceed at their potential rates
             fpi_p_vr(c,j) = 1.0_r8
             actual_immob_p_vr(c,j) = potential_immob_p_vr(c,j)
-            sminp_to_plant_vr(c,j) = col_plant_pdemand_vr(c,j)
+            sminp_to_plant_vr(c,j) = max(0._r8, col_plant_pdemand_vr(c,j))
 
          elseif(carbon_only .or. carbonnitrogen_only    ) then
 
             fpi_p_vr(c,j) = 1.0_r8
             actual_immob_p_vr(c,j) = potential_immob_p_vr(c,j)
-            sminp_to_plant_vr(c,j) =  col_plant_pdemand_vr(c,j)
+            sminp_to_plant_vr(c,j) = max(0._r8, col_plant_pdemand_vr(c,j))
             supplement_to_sminp_vr(c,j) = sum_pdemand - (solutionp_vr(c,j)/dt)
 
          else
@@ -3411,7 +3494,8 @@ contains
                fpi_p_vr(c,j) = 0.0_r8
             end if
 
-            sminp_to_plant_vr(c,j) = max( 0._r8,(solutionp_vr(c,j)/dt) - actual_immob_p_vr(c,j) )
+            sminp_to_plant_vr(c,j) = min(max(0._r8, col_plant_pdemand_vr(c,j)), &
+                 max(0._r8, (solutionp_vr(c,j)/dt) - actual_immob_p_vr(c,j)))
          end if
       end do 
    end do 
@@ -3535,7 +3619,7 @@ contains
             sum1 = 0._r8
             !$acc loop vector reduction(+:sum1)
             do j = 1, nlevdecomp
-               sum1 = sum1 + solutionp_vr(c,j) * dzsoi_decomp(j)
+               sum1 = sum1 + max(0._r8, solutionp_vr(c,j)) * dzsoi_decomp(j)
             end do
             solutionp_tot(fc) = sum1
          end do
@@ -3547,7 +3631,7 @@ contains
                c = filter_soilc(fc)
                !!! add P demand calculation
                if (solutionp_tot(fc)  >  0.) then
-                  puptake_prof(fc,j) = solutionp_vr(c,j) / solutionp_tot(fc)
+                  puptake_prof(fc,j) = max(0._r8, solutionp_vr(c,j)) / solutionp_tot(fc)
                else
                   puptake_prof(fc,j) = nfixation_prof(c,j)      ! need modifications
                endif
@@ -3653,8 +3737,9 @@ contains
      ! Routine called in Allocation Phase 3
      use pftvarcon   , only : npcropmin, grperc, grpnow
      use elm_varctl  , only : carbon_only, carbonnitrogen_only, carbonphosphorus_only, &
-                             use_moss_understory
+                              use_moss_understory, use_peatland_roots
      use elm_varcon  , only : secspday
+     use elm_varpar  , only : nlevdecomp
      use timeinfoMod , only : dayspyr_mod
      use pftvarcon   , only : noveg
 
@@ -3673,7 +3758,8 @@ contains
      !! Local P variables
      real(r8):: rc, rc_p, r            !Factors for nitrogen pool
      real(r8):: cpl,cpfr,cplw,cpdw,cpg !C:N ratios for leaf, fine root, and wood
-     integer :: ivt,fp ,p,c 
+     real(r8):: p_profile_uptake
+     integer :: ivt,fp ,p,c,j
 
      associate(&
         woody                        => veg_vp%woody                         , & ! Input:  [real(r8) (:)   ]  binary flag for woody lifeform (1=woody, 0=not woody)
@@ -3773,11 +3859,14 @@ contains
         p_allometry                  => cnstate_vars%p_allometry_patch      & ! Output: [real(r8) (:)   ]  P allocation index (DIM)
         )
       
-      !$acc parallel loop independent gang vector default(present)
+      !$acc parallel loop independent gang vector private(p_profile_uptake,j) default(present)
       do fp = 1, num_soilp 
          p= filter_soilp(fp) 
          c= veg_pp%column(p)
          ivt = veg_pp%itype(p)
+            ! P uptake is budgeted by layer in Allocation2. Use the column
+            ! fulfillment scalar for plant allocation and pool deployment.
+            p_profile_uptake = plant_pdemand(p) * fpg_p(c)
             ! set some local allocation variables
             f1 = froot_leaf(ivt)
             f2 = croot_stem(ivt)
@@ -3839,11 +3928,19 @@ contains
               !N pool modification
               if (use_peatland_roots .and. nu_com == 'RD' .and. .not. use_fates .and. &
                    top_pp%peat_depth(col_pp%topounit(c)) > 0._r8) then
-                 sminn_to_npool(p) = min(sminn_to_plant_patch(p), plant_ndemand(p) * fpg_p(c))
+                 if (carbon_only .or. carbonnitrogen_only) then
+                    ! FPG_P here reflects soil P uptake only. During carbon-only
+                    ! and C+N-only spinup, P is supplied separately, so do not
+                    ! use this soil-only diagnostic to cap mineral-N deployment.
+                    sminn_to_npool(p) = sminn_to_plant_patch(p)
+                 else
+                    sminn_to_npool(p) = min(sminn_to_plant_patch(p), plant_ndemand(p) * fpg_p(c))
+                 end if
               else
                  sminn_to_npool(p) = plant_ndemand(p) * min(fpg(c), fpg_p(c))
               end if
-              sminp_to_ppool(p) = plant_pdemand(p) * min(fpg(c), fpg_p(c))
+
+              sminp_to_ppool(p) = min(p_profile_uptake, plant_pdemand(p) * fpg(c))
 
               rc   = veg_vp%nstor(ivt) * max(annsum_npp(p) * n_allometry(p) / c_allometry(p), 0.01_r8)
               rc_p = veg_vp%nstor(ivt) * max(annsum_npp(p) * p_allometry(p) / c_allometry(p), 0.01_r8)
@@ -3869,7 +3966,7 @@ contains
               else
                  sminn_to_npool(p) = plant_ndemand(p) * fpg(c)
               end if
-              sminp_to_ppool(p) = plant_pdemand(p) * fpg_p(c)
+              sminp_to_ppool(p) = p_profile_uptake
 
               plant_nalloc(p) = sminn_to_npool(p) + retransn_to_npool(p)
               plant_palloc(p) = sminp_to_ppool(p) + retransp_to_ppool(p)

@@ -453,7 +453,7 @@ contains
 
     event = 'PhosphorusDeposition'
     call t_start_lnd(event)
-    call PhosphorusDeposition(bounds,  atm2lnd_vars )
+    call PhosphorusDeposition(bounds,  atm2lnd_vars, canopystate_vars )
     call t_stop_lnd(event)
 
     !-------------------------------------------------------------------------------------------------

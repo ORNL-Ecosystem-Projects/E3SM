@@ -973,6 +973,7 @@ module VegetationDataType
     real(r8), pointer :: frootp_to_litter                    (:)     ! fine root P litterfall (gP/m2/s)
     real(r8), pointer :: retransp_to_ppool                   (:)     ! deployment of retranslocated P (gP/m2/s)
     real(r8), pointer :: sminp_to_ppool                      (:)     ! deployment of soil mineral P uptake (gP/m2/s)
+    real(r8), pointer :: pdep_to_ppool                       (:)     ! soluble atmospheric P deposition intercepted by moss (gP/m2/s)
     real(r8), pointer :: ppool_to_grainp                     (:)     ! allocation to grain P for prognostic crop (gP/m2/s)
     real(r8), pointer :: ppool_to_grainp_storage             (:)     ! allocation to grain P storage for prognostic crop (gP/m2/s)
     real(r8), pointer :: ppool_to_leafp                      (:)     ! allocation to leaf P (gP/m2/s)
@@ -10296,6 +10297,7 @@ module VegetationDataType
     allocate(this%frootp_to_litter                    (begp:endp)) ; this%frootp_to_litter                    (:) = spval
     allocate(this%retransp_to_ppool                   (begp:endp)) ; this%retransp_to_ppool                   (:) = spval
     allocate(this%sminp_to_ppool                      (begp:endp)) ; this%sminp_to_ppool                      (:) = spval
+    allocate(this%pdep_to_ppool                       (begp:endp)) ; this%pdep_to_ppool                       (:) = spval
     allocate(this%biochem_pmin_to_plant               (begp:endp)) ; this%biochem_pmin_to_plant               (:) = spval
     allocate(this%ppool_to_leafp                      (begp:endp)) ; this%ppool_to_leafp                      (:) = spval
     allocate(this%ppool_to_leafp_storage              (begp:endp)) ; this%ppool_to_leafp_storage              (:) = spval
@@ -10622,6 +10624,11 @@ module VegetationDataType
          avgflag='A', long_name='deployment of retranslocated P', &
          ptr_patch=this%retransp_to_ppool)
 
+    this%pdep_to_ppool(begp:endp) = spval
+    call hist_addfld1d (fname='PDEP_TO_PPOOL', units='gP/m^2/s', &
+         avgflag='A', long_name='soluble atmospheric P deposition intercepted by moss', &
+         ptr_patch=this%pdep_to_ppool, default='inactive')
+
     this%sminp_to_ppool(begp:endp) = spval
     call hist_addfld1d (fname='SMINP_TO_PPOOL', units='gP/m^2/s', &
          avgflag='A', long_name='deployment of soil mineral P uptake', &
@@ -10747,7 +10754,7 @@ module VegetationDataType
 
     this%pdeploy(begp:endp) = spval
     call hist_addfld1d (fname='PDEPLOY', units='gP/m^2/s', &
-         avgflag='A', long_name='total P deployed in new growth', &
+         avgflag='A', long_name='total plant P pool input from uptake, retranslocation, and moss-intercepted deposition', &
          ptr_patch=this%pdeploy)
 
     this%wood_harvestp(begp:endp) = spval
@@ -11035,6 +11042,7 @@ module VegetationDataType
        this%frootp_to_litter(i)                    = value_patch
        this%retransp_to_ppool(i)                   = value_patch
        this%sminp_to_ppool(i)                      = value_patch
+       this%pdep_to_ppool(i)                       = value_patch
        this%supplement_to_ppool_reserve(i)          = value_patch
        this%ppool_to_leafp(i)                      = value_patch
        this%ppool_to_leafp_storage(i)              = value_patch
@@ -11108,10 +11116,12 @@ module VegetationDataType
     do fp = 1,num_soilp
        p = filter_soilp(fp)
 
-       ! total P deployment (from sminn and retranslocated P pool) (PDEPLOY)
+       ! total P deployment to the plant P pool from soil uptake,
+       ! retranslocation, and soluble moss-intercepted atmospheric deposition.
        this%pdeploy(p) = &
             this%sminp_to_ppool(p) + &
-            this%retransp_to_ppool(p)
+            this%retransp_to_ppool(p) + &
+            this%pdep_to_ppool(p)
 
        ! pft-level wood harvest
        this%wood_harvestp(p) = &

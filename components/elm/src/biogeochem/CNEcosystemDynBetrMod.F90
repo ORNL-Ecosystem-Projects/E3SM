@@ -214,7 +214,7 @@ module CNEcosystemDynBetrMod
 
        call t_startf('PhosphorusDeposition')
        call PhosphorusDeposition(bounds, &
-            atm2lnd_vars)
+            atm2lnd_vars, canopystate_vars)
        call t_stopf('PhosphorusDeposition')
 
        !This specifies the vertical distribution of deposition fluxes and

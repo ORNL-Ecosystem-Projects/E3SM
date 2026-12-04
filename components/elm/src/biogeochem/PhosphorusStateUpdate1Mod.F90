@@ -294,9 +294,12 @@ contains
                         - veg_pf%crop_seedp_to_leaf(p) * dt
               end if
 
-              ! uptake from soil mineral N pool
+              ! uptake from the soil mineral P pool
               veg_ps%ppool(p) = &
                     veg_ps%ppool(p) + veg_pf%sminp_to_ppool(p)*dt
+              ! soluble atmospheric P intercepted by living moss enters its
+              ! plant P pool directly; insoluble intercepted P remains soil input.
+              veg_ps%ppool(p) = veg_ps%ppool(p) + veg_pf%pdep_to_ppool(p)*dt
               if (nu_com .ne. 'RD' .or. use_moss_understory) then
                  ! Includes the reserve refill portion of external P in RD peatlands.
                  veg_ps%ppool(p) = veg_ps%ppool(p) + veg_pf%supplement_to_plantp(p)*dt

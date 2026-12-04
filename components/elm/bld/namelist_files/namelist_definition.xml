@@ -1035,14 +1035,18 @@ Set it explicitly to FALSE to run peatland hydrology with standard roots.
 
 <entry id="use_moss_capillary_nutrients" type="logical" category="bgc"
        group="elm_inparm" valid_values="" value=".false.">
-Enable an experimental peatland nonvascular-PFT mineral-N access profile.
-Ordinary access uses the peatland biophysical ROOTFR profile. Up to
-moss_capillary_max_demand_fraction of demand is redistributed between the
-bottom of that profile and the layer intersecting the water table when the
-complete intervening liquid-water pathway is hydraulically conductive. This
-option currently applies only to the RD nutrient-competition scheme and
-requires use_peatland_roots=.true. It defaults to TRUE when use_humhol is
-enabled; set it explicitly to FALSE to retain ordinary root-only access.
+Enable an experimental peatland nonvascular-PFT mineral-N and mineral-P
+access profile. With use_peatland_roots=.true., both N and P demand use the
+same peatland PFT root-access profile on peat columns: vascular access is
+restricted to the unsaturated rooted profile, and nonvascular access uses its
+prescribed peatland root profile. This option can extend a bounded fraction of
+nonvascular demand from the bottom of that profile toward the layer
+intersecting the water table when the intervening liquid-water pathway is
+hydraulically conductive. The capillary N share is weighted by mineral-N
+availability and the P share by solution-P availability. It applies to the RD
+nutrient-competition scheme and requires use_peatland_roots=.true. It defaults
+to TRUE when use_humhol is enabled; set it explicitly to FALSE to retain the
+root-profile baseline without capillary extension.
 </entry>
 
 <entry id="use_prognostic_moss_water" type="logical" category="physics"

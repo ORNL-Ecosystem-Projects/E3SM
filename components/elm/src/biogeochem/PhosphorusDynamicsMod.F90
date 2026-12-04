@@ -14,7 +14,7 @@ module PhosphorusDynamicsMod
   use elm_varcon          , only : dzsoi_decomp, zisoi
   use atm2lndType         , only : atm2lnd_type
   use elm_varpar          , only : nlevdecomp
-  use elm_varctl          , only : use_vertsoilc
+  use elm_varctl          , only : use_vertsoilc, use_humhol, use_moss_understory
 
   use subgridAveMod       , only : p2c
   use CNStateType         , only : cnstate_type
@@ -24,6 +24,8 @@ module PhosphorusDynamicsMod
   use VegetationType      , only : veg_pp
   use VegetationDataType  , only : veg_ns, veg_pf
   use VegetationPropertiesType      , only : veg_vp
+  use CanopyStateType     , only : canopystate_type
+  use NitrogenDynamicsMod , only : CNNDynamicsParamsInst
   use elm_varctl          , only : NFIX_PTASE_plant
   use elm_varctl          , only : use_fates, iulog
   use elm_instMod         , only : alm_fates
@@ -48,36 +50,120 @@ module PhosphorusDynamicsMod
 
 contains
   !-----------------------------------------------------------------------
-  subroutine PhosphorusDeposition( bounds, atm2lnd_vars )
+  subroutine PhosphorusDeposition( bounds, atm2lnd_vars, canopystate_vars )
     ! BY X. SHI
     ! !DESCRIPTION:
     ! On the radiation time step, update the phosphorus deposition rate
-    ! from atmospheric forcing. For now it is assumed that all the atmospheric
-    ! P deposition goes to the soil mineral P pool.
-    ! This could be updated later to divide the inputs between mineral P absorbed
-    ! directly into the canopy and mineral P entering the soil pool.
+    ! from atmospheric forcing. In peatland moss-understory mode, soluble P
+    ! intercepted by the full-cover moss overlay enters its plant P pool;
+    ! insoluble intercepted P and all non-intercepted P enter soil mineral P.
     !
     ! !ARGUMENTS:
     type(bounds_type)  , intent(in) :: bounds 
     type(atm2lnd_type)       , intent(in)    :: atm2lnd_vars
+    type(canopystate_type), intent(in) :: canopystate_vars
     !
     ! !LOCAL VARIABLES:
-    integer :: g,c,fc                ! indices
+    integer :: g,c,p                 ! indices
     integer :: begc ,endc 
+    real(r8) :: moss_column_lai, moss_column_cover, moss_patch_lai
+    real(r8) :: moss_pdep_fraction, intercepted_soluble_p, overlay_bgc_weight
+    real(r8) :: total_pdep_flux
+    real(r8) :: moss_capture_fraction, moss_pdep_soluble_fraction
+    logical :: has_moss_overlay
+    real(r8), parameter :: k_intercept = 1.2_r8
     !-----------------------------------------------------------------------
 
     associate(&
          forc_pdep     =>  atm2lnd_vars%forc_pdep_grc     , & ! Input:  [real(r8) (:)]  Phosphorus deposition rate (gP/m2/s)
-         pdep_to_sminp =>  col_pf%pdep_to_sminp   & ! Output: [real(r8) (:)]
+         pdep_to_sminp =>  col_pf%pdep_to_sminp   , & ! Output: [real(r8) (:)]
+         elai          =>  canopystate_vars%elai_patch, &
+         tlai          =>  canopystate_vars%tlai_patch, &
+         pdep_to_ppool =>  veg_pf%pdep_to_ppool & ! Output: intercepted soluble atmospheric P
          )
 
       begc = bounds%begc
       endc = bounds%endc
+      moss_capture_fraction = CNNDynamicsParamsInst%moss_ndep_full_cover_capture_fraction
+      moss_pdep_soluble_fraction = CNNDynamicsParamsInst%moss_pdep_soluble_fraction
       ! Loop through columns
-      !$acc parallel loop independent gang vector private(c,g) default(present)
+      !$acc parallel loop independent gang vector private(c,g,p,moss_column_lai, &
+      !$acc& moss_column_cover,moss_patch_lai,moss_pdep_fraction, &
+      !$acc& intercepted_soluble_p,overlay_bgc_weight,total_pdep_flux, &
+      !$acc& has_moss_overlay) firstprivate(moss_capture_fraction, &
+      !$acc& moss_pdep_soluble_fraction) default(present)
       do c = begc, endc
          g = col_pp%gridcell(c)
-         pdep_to_sminp(c) = forc_pdep(g)
+         total_pdep_flux = forc_pdep(g)
+         pdep_to_sminp(c) = total_pdep_flux
+
+         do p = col_pp%pfti(c), col_pp%pftf(c)
+            pdep_to_ppool(p) = 0._r8
+         end do
+
+         if (.not. use_humhol .or. use_fates) cycle
+
+         moss_column_lai = 0._r8
+         moss_column_cover = 0._r8
+         overlay_bgc_weight = 0._r8
+         has_moss_overlay = .false.
+         if (use_moss_understory) then
+            do p = col_pp%pfti(c), col_pp%pftf(c)
+               has_moss_overlay = has_moss_overlay .or. veg_pp%is_moss_bgc_overlay(p)
+            end do
+         end if
+         if (has_moss_overlay) then
+            ! The biologically active moss overlay represents full cover of
+            ! this peat column, independent of the host canopy area fractions.
+            moss_column_cover = 1._r8
+            do p = col_pp%pfti(c), col_pp%pftf(c)
+               if (veg_pp%active(p)) moss_column_lai = moss_column_lai + &
+                    canopystate_vars%moss_understory_lai_patch(p) * veg_pp%wtcol(p)
+               if (veg_pp%is_moss_bgc_overlay(p)) overlay_bgc_weight = &
+                    overlay_bgc_weight + max(0._r8, veg_pp%bgc_wtcol(p))
+            end do
+         else
+            do p = col_pp%pfti(c), col_pp%pftf(c)
+               if (veg_pp%active(p) .and. &
+                   nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
+                  moss_patch_lai = elai(p)
+                  if (use_moss_understory) moss_patch_lai = tlai(p)
+                  moss_column_lai = moss_column_lai + moss_patch_lai * veg_pp%wtcol(p)
+                  moss_column_cover = moss_column_cover + veg_pp%wtcol(p)
+               end if
+            end do
+         end if
+
+         if (moss_column_lai <= 0._r8) cycle
+
+         if (use_moss_understory) then
+            moss_pdep_fraction = moss_capture_fraction * &
+                 min(1._r8, moss_column_cover)
+         else
+            moss_pdep_fraction = 1._r8 - exp(-k_intercept * moss_column_lai)
+         end if
+         intercepted_soluble_p = total_pdep_flux * moss_pdep_fraction * moss_pdep_soluble_fraction
+         pdep_to_sminp(c) = total_pdep_flux - intercepted_soluble_p
+
+         if (has_moss_overlay .and. overlay_bgc_weight > tiny(1._r8)) then
+            do p = col_pp%pfti(c), col_pp%pftf(c)
+               if (veg_pp%is_moss_bgc_overlay(p) .and. veg_pp%bgc_wtcol(p) > tiny(1._r8)) then
+                  ! Rates are per unit biological patch area; weighting all
+                  ! overlay patches by bgc_wtcol recovers the column input once.
+                  pdep_to_ppool(p) = intercepted_soluble_p / overlay_bgc_weight
+               end if
+            end do
+         else if (.not. has_moss_overlay .and. moss_column_lai > tiny(1._r8)) then
+            do p = col_pp%pfti(c), col_pp%pftf(c)
+               if (veg_pp%active(p) .and. &
+                   nint(veg_vp%nonvascular(veg_pp%itype(p))) == 1) then
+                  moss_patch_lai = elai(p)
+                  if (use_moss_understory) moss_patch_lai = tlai(p)
+                  pdep_to_ppool(p) = intercepted_soluble_p * moss_patch_lai / &
+                       moss_column_lai
+               end if
+            end do
+         end if
       end do
 
     end associate
